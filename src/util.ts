@@ -1,0 +1,164 @@
+// Byte, hashing and path helpers that only rely on Web APIs (WebCrypto, TextEncoder, btoa),
+// so they behave the same on desktop, iOS, Android, in the setup webapp and under Node tests.
+
+export type Bytes = ArrayBuffer | Uint8Array;
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+export function utf8(s: string): Uint8Array {
+	return encoder.encode(s);
+}
+
+export function fromUtf8(b: Bytes): string {
+	return decoder.decode(b instanceof Uint8Array ? b : new Uint8Array(b));
+}
+
+/** A standalone ArrayBuffer holding exactly these bytes (requestUrl and WebCrypto want plain buffers). */
+export function toArrayBuffer(b: Bytes | string): ArrayBuffer {
+	if (typeof b === "string") b = utf8(b);
+	if (b instanceof ArrayBuffer) return b;
+	return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer;
+}
+
+export function toHex(b: Bytes): string {
+	const u = b instanceof Uint8Array ? b : new Uint8Array(b);
+	let s = "";
+	for (let i = 0; i < u.length; i++) s += u[i].toString(16).padStart(2, "0");
+	return s;
+}
+
+export async function sha256Hex(data: Bytes | string): Promise<string> {
+	return toHex(await crypto.subtle.digest("SHA-256", toArrayBuffer(data)));
+}
+
+export async function sha1Hex(data: Bytes | string): Promise<string> {
+	return toHex(await crypto.subtle.digest("SHA-1", toArrayBuffer(data)));
+}
+
+export async function hmacSha256(key: Bytes | string, data: string): Promise<ArrayBuffer> {
+	const k = await crypto.subtle.importKey("raw", toArrayBuffer(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+	return crypto.subtle.sign("HMAC", k, toArrayBuffer(data));
+}
+
+export function concatBytes(...parts: Bytes[]): Uint8Array {
+	const arrays = parts.map((p) => (p instanceof Uint8Array ? p : new Uint8Array(p)));
+	const out = new Uint8Array(arrays.reduce((n, a) => n + a.length, 0));
+	let offset = 0;
+	for (const a of arrays) {
+		out.set(a, offset);
+		offset += a.length;
+	}
+	return out;
+}
+
+export function base64Encode(b: Bytes): string {
+	const u = b instanceof Uint8Array ? b : new Uint8Array(b);
+	let binary = "";
+	const chunk = 0x8000;
+	for (let i = 0; i < u.length; i += chunk) {
+		binary += String.fromCharCode.apply(null, u.subarray(i, i + chunk) as unknown as number[]);
+	}
+	return btoa(binary);
+}
+
+export function base64Decode(s: string): Uint8Array {
+	const binary = atob(s.replace(/\s+/g, ""));
+	const out = new Uint8Array(binary.length);
+	for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+	return out;
+}
+
+export function base64UrlEncode(b: Bytes): string {
+	return base64Encode(b).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export function base64UrlDecode(s: string): Uint8Array {
+	const b64 = s.replace(/-/g, "+").replace(/_/g, "/");
+	return base64Decode(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
+}
+
+/** RFC 3986 encoding of one path segment (encodeURIComponent leaves !'()* alone). */
+export function encodeSegment(s: string): string {
+	return encodeURIComponent(s).replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+}
+
+export function encodePath(path: string): string {
+	return path.split("/").map(encodeSegment).join("/");
+}
+
+export function parentDir(path: string): string {
+	const i = path.lastIndexOf("/");
+	return i < 0 ? "" : path.slice(0, i);
+}
+
+/** All ancestor folders of a file path, outermost first: "a/b/c.md" -> ["a", "a/b"]. */
+export function ancestorDirs(path: string): string[] {
+	const parts = path.split("/").slice(0, -1);
+	return parts.map((_, i) => parts.slice(0, i + 1).join("/"));
+}
+
+/** Canonical form used to match the same file across devices and servers. */
+export function normalizeKey(path: string): string {
+	return path.normalize("NFC").replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/^\/+|\/+$/g, "");
+}
+
+/**
+ * Compile gitignore-flavoured globs: `*` and `?` stay inside a path segment, `**` crosses them,
+ * a trailing `/` means "this folder and everything in it", and a pattern without `/` matches
+ * a file or folder name anywhere in the vault.
+ */
+export function compileGlobs(patterns: string[]): (path: string) => boolean {
+	const regexes = patterns
+		.map((p) => p.trim())
+		.filter((p) => p && !p.startsWith("#"))
+		.map(globToRegExp);
+	return (path) => regexes.some((r) => r.test(path));
+}
+
+function globToRegExp(pattern: string): RegExp {
+	let p = pattern.replace(/\\/g, "/");
+	const anchored = p.replace(/\/$/, "").includes("/");
+	p = p.replace(/^\//, "");
+	if (p.endsWith("/")) p += "**";
+	let re = "";
+	for (let i = 0; i < p.length; i++) {
+		const c = p[i];
+		if (c === "*" && p[i + 1] === "*") {
+			const slashAfter = p[i + 2] === "/";
+			re += slashAfter ? "(?:.*/)?" : ".*";
+			i += slashAfter ? 2 : 1;
+		} else if (c === "*") re += "[^/]*";
+		else if (c === "?") re += "[^/]";
+		else re += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+	}
+	// Matching a folder also matches everything inside it.
+	return new RegExp((anchored ? "^" : "^(?:.*/)?") + re + "(?:/.*)?$");
+}
+
+/** "Notes/Plan.md" -> "Notes/Plan (conflict 2026-12-01 153012).md" */
+export function conflictPath(path: string, when: Date, attempt = 0): string {
+	const pad = (n: number) => String(n).padStart(2, "0");
+	const stamp =
+		`${when.getFullYear()}-${pad(when.getMonth() + 1)}-${pad(when.getDate())} ` +
+		`${pad(when.getHours())}${pad(when.getMinutes())}${pad(when.getSeconds())}`;
+	const suffix = ` (conflict ${stamp}${attempt ? ` ${attempt + 1}` : ""})`;
+	const dir = parentDir(path);
+	const name = path.slice(dir ? dir.length + 1 : 0);
+	const dot = name.lastIndexOf(".");
+	const renamed = dot > 0 ? name.slice(0, dot) + suffix + name.slice(dot) : name + suffix;
+	return dir ? `${dir}/${renamed}` : renamed;
+}
+
+/** Run tasks with at most `limit` in flight. */
+export async function runPool<T>(items: T[], limit: number, task: (item: T) => Promise<void>): Promise<void> {
+	let next = 0;
+	const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+		while (next < items.length) await task(items[next++]);
+	});
+	await Promise.all(workers);
+}
+
+export function errorMessage(e: unknown): string {
+	return e instanceof Error ? e.message : String(e);
+}

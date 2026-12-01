@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- No network access at all: what you type here cannot leave the page. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:">
+<meta name="referrer" content="no-referrer">
+<title>Personal Vault Sync – setup code</title>
+<style>
+	:root { color-scheme: light dark; --fg: #1d1d1f; --muted: #6e6e73; --bg: #fff; --card: #f5f5f7; --line: #d2d2d7; --accent: #6b4de6; --warn: #b3261e; }
+	@media (prefers-color-scheme: dark) { :root { --fg: #f5f5f7; --muted: #a1a1a6; --bg: #161617; --card: #222224; --line: #3a3a3d; --accent: #9d86ff; --warn: #ff8a80; } }
+	* { box-sizing: border-box; }
+	body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+	main { max-width: 640px; margin: 0 auto; padding: 24px 16px 64px; }
+	h1 { font-size: 24px; margin: 0 0 4px; }
+	h2 { font-size: 17px; margin: 0 0 12px; }
+	.lead, .hint { color: var(--muted); }
+	.hint { font-size: 13px; margin: 4px 0 0; }
+	.card { background: var(--card); border-radius: 12px; padding: 16px; margin: 16px 0; }
+	.row { margin: 0 0 14px; }
+	.row:last-child { margin-bottom: 0; }
+	label.title { display: block; font-weight: 600; margin-bottom: 4px; }
+	input[type=text], input[type=password], input[type=number], select, textarea {
+		width: 100%; padding: 8px 10px; font: inherit; color: inherit; background: var(--bg);
+		border: 1px solid var(--line); border-radius: 8px;
+	}
+	textarea { resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+	.secret { display: flex; gap: 6px; }
+	.check { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+	.check input { width: 18px; height: 18px; }
+	details summary { cursor: pointer; font-weight: 600; font-size: 17px; }
+	details[open] summary { margin-bottom: 12px; }
+	button { font: inherit; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: inherit; cursor: pointer; }
+	button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; padding: 10px 18px; }
+	button:disabled { opacity: .6; cursor: progress; }
+	.buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+	.warn { color: var(--warn); }
+	#qr-wrap { text-align: center; }
+	#qr { max-width: 100%; image-rendering: pixelated; border-radius: 8px; }
+	#summary { padding-left: 20px; }
+	a.button { display: inline-block; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); color: inherit; text-decoration: none; }
+	ol, ul { padding-left: 20px; }
+	li { margin-bottom: 8px; }
+	.install-codes { display: flex; flex-wrap: wrap; justify-content: center; gap: 16px; margin: 12px 0; }
+	.install-code { display: flex; flex-direction: column; align-items: center; gap: 4px; color: inherit; text-decoration: none; font-size: 13px; font-weight: 600; }
+	.install-code canvas { width: 160px; height: 160px; image-rendering: pixelated; border-radius: 8px; }
+</style>
+</head>
+<body>
+<main>
+	<h1>Personal Vault Sync setup</h1>
+	<p class="lead">Fill in your storage once, then scan the code with each phone. Everything stays in this page: it has no network access and saves nothing.</p>
+
+	<form id="form" autocomplete="off">
+		<section class="card">
+			<h2>Storage</h2>
+			<div class="row">
+				<label class="title" for="backend">Backend</label>
+				<select id="backend"></select>
+			</div>
+			<div class="row" id="preset-row">
+				<label class="title" for="preset">Preset</label>
+				<select id="preset"></select>
+				<p class="hint" id="preset-note">Fills in the endpoint, region and URL style for a known service.</p>
+			</div>
+			<div id="fields"></div>
+			<div class="row">
+				<label class="title" for="envfile">Or fill in from a .env file</label>
+				<input type="file" id="envfile">
+				<p class="hint" id="env-messages">The file is read here in the page, not uploaded.</p>
+			</div>
+		</section>
+
+		<section class="card">
+			<details>
+				<summary>Sync options</summary>
+				<div id="options"></div>
+			</details>
+		</section>
+
+		<section class="card">
+			<h2>Protect the code</h2>
+			<div class="row">
+				<label class="title" for="passphrase">Passphrase (optional)</label>
+				<div class="secret">
+					<input type="password" id="passphrase" spellcheck="false" autocapitalize="off">
+					<button type="button" id="show-passphrase">Show</button>
+				</div>
+				<p class="hint">Without one, anyone who sees or photographs the code gets your credentials. With one, you type it on the phone after scanning.</p>
+			</div>
+		</section>
+
+		<button type="submit" class="primary" id="make">Make setup code</button>
+	</form>
+
+	<section class="card" id="result" hidden>
+		<h2>Scan with the phone</h2>
+		<p class="warn" id="problem" hidden></p>
+		<div id="qr-wrap"><canvas id="qr" aria-label="Setup QR code"></canvas></div>
+		<ul id="summary"></ul>
+		<label class="title" for="link">Setup link</label>
+		<textarea id="link" rows="3" readonly></textarea>
+		<div class="buttons">
+			<button type="button" id="copy-link">Copy link</button>
+			<a class="button" id="open-link" href="#">Open in Obsidian (this device)</a>
+			<button type="button" id="copy-env">Copy as .env</button>
+			<button type="button" id="download-env">Download .env</button>
+		</div>
+		<p class="hint">The .env holds the same settings, for building a plugin with them baked in.</p>
+	</section>
+
+	<section class="card">
+		<h2>On each phone</h2>
+		<ol>
+			<li>Install Obsidian.</li>
+			<li>Install the plugin, in one of two ways:
+				<ul>
+					<li><strong>Into a vault you already have, with BRAT.</strong> BRAT installs plugins from their <a id="repo-link" href="#">GitHub releases</a> and keeps them up to date. Scan these codes in order with the phone's camera, or tap them on the phone:
+						<div class="install-codes">
+							<a class="install-code" id="brat-get" href="obsidian://show-plugin?id=obsidian42-brat"><canvas id="qr-brat" aria-label="QR code: BRAT in Obsidian's plugin browser"></canvas>1. Get BRAT</a>
+							<a class="install-code" id="brat-add" href="#"><canvas id="qr-plugin" aria-label="QR code: add Personal Vault Sync with BRAT"></canvas>2. Add Personal Vault Sync</a>
+						</div>
+						The first opens BRAT in Obsidian's plugin browser: tap Install, then Enable. If Obsidian says community plugins are off, turn them on under Settings → Community plugins first. The second opens BRAT with this plugin filled in: tap Add plugin. Check that Personal Vault Sync is enabled under Settings → Community plugins.
+					</li>
+					<li><strong>As a new vault.</strong> <span id="vault-local">Copy the starter vault (<code>npm run starter-vault</code> makes <code>dist/starter-vault/Vault.zip</code>) to the phone</span><span id="vault-online" hidden>Open this page on the phone and <a href="./Vault.zip" download>download the starter vault</a></span>, unzip it and open the folder as a vault (on iPhone, put it in On My iPhone → Obsidian, not iCloud), then trust the plugin when asked. It is an empty vault with the plugin already installed; the first sync downloads your notes.</li>
+				</ul>
+			</li>
+			<li>Scan the setup code with the camera app and open the link in Obsidian, then confirm. If the camera does not offer to open it, copy the link and use Settings → Personal Vault Sync → Import setup link.</li>
+		</ol>
+	</section>
+</main>
+<script src="./app.ts"></script>
+</body>
+</html>

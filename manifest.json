@@ -1,0 +1,10 @@
+{
+  "id": "personal-vault-sync",
+  "name": "Personal Vault Sync",
+  "version": "0.1.0",
+  "minAppVersion": "1.4.0",
+  "description": "Sync this vault with your own WebDAV, S3, GitHub or CouchDB storage. Works on desktop, iOS and Android.",
+  "author": "t1nk333r",
+  "authorUrl": "https://github.com/t1nk333r",
+  "isDesktopOnly": false
+}

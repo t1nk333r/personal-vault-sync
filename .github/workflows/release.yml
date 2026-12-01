@@ -1,0 +1,35 @@
+# A tag such as 0.2.0 (no "v": BRAT compares it with manifest.json) publishes a release with the
+# files BRAT installs, main.js and manifest.json, built without credentials.
+name: Release
+
+on:
+  push:
+    tags: ["[0-9]+.[0-9]+.[0-9]+*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build:no-env
+      - run: npm run check-public -- --tag "$GITHUB_REF_NAME"
+      - run: npm run starter-vault
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" \
+            dist/plugin/main.js dist/plugin/manifest.json dist/starter-vault/Vault.zip \
+            --title "$GITHUB_REF_NAME" --generate-notes --verify-tag "${flags[@]}"

@@ -1,0 +1,36 @@
+{
+  "name": "personal-vault-sync",
+  "version": "0.1.0",
+  "description": "Obsidian plugin: sync a vault on desktop, iOS and Android with your own WebDAV, S3 (Garage), GitHub or CouchDB storage.",
+  "homepage": "https://t1nk333r.github.io/personal-vault-sync/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/t1nk333r/personal-vault-sync.git"
+  },
+  "bugs": "https://github.com/t1nk333r/personal-vault-sync/issues",
+  "scripts": {
+    "build": "tsx scripts/build.ts",
+    "build:no-env": "tsx scripts/build.ts --no-env",
+    "dev": "tsx scripts/build.ts --watch",
+    "typecheck": "tsc -p .",
+    "test": "tsx --test test/unit/*.test.ts",
+    "test:backends": "tsx --test --test-concurrency=1 test/integration/*.test.ts",
+    "starter-vault": "tsx scripts/starter-vault.ts",
+    "publish-site": "tsx scripts/publish-site.ts",
+    "check-public": "tsx scripts/check-public.ts",
+    "version": "tsx scripts/version-bump.ts && git add manifest.json"
+  },
+  "license": "MIT",
+  "type": "commonjs",
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@xmldom/xmldom": "^0.9.12",
+    "esbuild": "^0.28.2",
+    "jsqr": "^1.4.0",
+    "obsidian": "^1.14.4",
+    "qrcode-generator": "^2.0.4",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  },
+  "private": true
+}
