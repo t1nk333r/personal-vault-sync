@@ -9,6 +9,7 @@ import {
 	encodePath,
 	encodeSegment,
 	normalizeKey,
+	removeEmptyDirs,
 	runPool,
 } from "../../src/util";
 
@@ -97,4 +98,42 @@ test("runPool keeps at most `limit` tasks in flight and runs them all", async ()
 	});
 	assert.equal(peak, 3);
 	assert.deepEqual(done.sort(), [1, 2, 3, 4, 5, 6, 7]);
+});
+
+/** A disk with the given files; folders exist where files imply them or are listed explicitly. */
+function disk(files: string[], extraDirs: string[] = []) {
+	const removed: string[] = [];
+	const live = new Set(files);
+	const dirs = new Set(extraDirs);
+	for (const f of files) for (let d = f.slice(0, f.lastIndexOf("/")); d; d = d.slice(0, Math.max(0, d.lastIndexOf("/")))) dirs.add(d);
+	const childrenOf = (dir: string, of: Set<string>) => [...of].filter((p) => p.startsWith(dir + "/") && !p.slice(dir.length + 1).includes("/"));
+	return {
+		removed,
+		adapter: {
+			async list(dir: string) {
+				return { files: childrenOf(dir, live), folders: childrenOf(dir, dirs) };
+			},
+			async rmdir(dir: string, recursive: boolean) {
+				assert.equal(recursive, false);
+				// Mobile adapters delete recursively whatever they are told, so a non-empty rmdir loses data.
+				assert.deepEqual([...childrenOf(dir, live), ...childrenOf(dir, dirs)], [], `${dir} is not empty`);
+				dirs.delete(dir);
+				removed.push(dir);
+			},
+		},
+	};
+}
+
+test("removeEmptyDirs removes the emptied folder and its empty parents", async () => {
+	const d = disk(["Keep/other.md"], ["Keep/Old/Deeper/Deepest"]);
+	await removeEmptyDirs(d.adapter, "Keep/Old/Deeper/Deepest");
+	assert.deepEqual(d.removed, ["Keep/Old/Deeper/Deepest", "Keep/Old/Deeper", "Keep/Old"]);
+});
+
+test("removeEmptyDirs keeps folders that hold only hidden entries", async () => {
+	// The vault index never shows dot-entries, so a folder holding a .git checkout looks empty to it.
+	const d = disk(["Code/repo/.git/HEAD", "Photos/.DS_Store"]);
+	await removeEmptyDirs(d.adapter, "Code/repo");
+	await removeEmptyDirs(d.adapter, "Photos");
+	assert.deepEqual(d.removed, []);
 });

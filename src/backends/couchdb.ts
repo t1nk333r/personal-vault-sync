@@ -4,6 +4,11 @@ import { normalizeKey } from "../util";
 import type { Backend, RemoteEntry } from "./types";
 
 const ID_PREFIX = "f:";
+/**
+ * _all_docs sorts ids by raw UTF-8 bytes, so a sentinel like "f:\ufff0" sorts before ids that start
+ * with an emoji ("f:🗂️ …"). The byte after ':' is ';', so [ "f:", "f;" ) is exactly the "f:" ids.
+ */
+const ID_END = "f;";
 const PAGE = 1000;
 
 /**
@@ -30,7 +35,7 @@ export class CouchDbBackend implements Backend {
 			const query =
 				`include_docs=true&limit=${PAGE + 1}` +
 				`&startkey=${encodeURIComponent(JSON.stringify(startkey))}` +
-				`&endkey=${encodeURIComponent(JSON.stringify(ID_PREFIX + "\ufff0"))}`;
+				`&endkey=${encodeURIComponent(JSON.stringify(ID_END))}&inclusive_end=false`;
 			const res = await this.call("GET", `/_all_docs?${query}`);
 			if (res.status === 404) {
 				await this.createDatabase();

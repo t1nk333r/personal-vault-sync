@@ -18,6 +18,8 @@ const TRICKY = [
 	"Names/Spaces and #hash & 100% + plus's (1).md",
 	"Names/Ünïcödé café 日本語.md",
 	"Names/[brackets] {braces} ~tilde=equals,comma;semi@at.md",
+	// Sorts after "\ufff0" by UTF-8 bytes: CouchDB's _all_docs range once missed it.
+	"🗂️ Archive/x.md",
 ];
 
 function backendFor(settings: Settings, label: string): Backend {

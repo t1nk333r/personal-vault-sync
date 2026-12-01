@@ -3,7 +3,7 @@ import { trimSlashes } from "../config";
 import { expectStatus, HttpClient, HttpRequest, HttpResponse, responseText } from "../http";
 import { encodePath, encodeSegment, hmacSha256, normalizeKey, sha256Hex, toHex } from "../util";
 import type { Backend, RemoteEntry, XmlParser } from "./types";
-import { childElements, childText } from "./xml";
+import { childElements, childText, documentRoot } from "./xml";
 
 /** S3-compatible object storage (AWS, Garage, Cloudflare R2, Backblaze B2, MinIO, …) signed with SigV4. */
 export class S3Backend implements Backend {
@@ -25,13 +25,16 @@ export class S3Backend implements Backend {
 		const listPrefix = this.prefix ? this.prefix + "/" : "";
 		let token: string | undefined;
 		do {
-			const query: Record<string, string> = { "list-type": "2" };
+			// encoding-type=url keeps keys with characters XML 1.0 cannot carry (control characters) from
+			// breaking the whole listing.
+			const query: Record<string, string> = { "list-type": "2", "encoding-type": "url" };
 			if (listPrefix) query.prefix = listPrefix;
 			if (token) query["continuation-token"] = token;
 			const res = expectStatus(await this.request("GET", "", query), [200], "Listing bucket");
-			const doc = this.parseXml(responseText(res)).documentElement;
+			const doc = documentRoot(this.parseXml(responseText(res)), "ListBucketResult", "Listing bucket");
+			const decode = childText(doc, "EncodingType") === "url" ? decodeListedKey : (k: string) => k;
 			for (const item of childElements(doc, "Contents")) {
-				const fullKey = childText(item, "Key") ?? "";
+				const fullKey = decode(childText(item, "Key") ?? "");
 				if (!fullKey.startsWith(listPrefix) || fullKey.endsWith("/")) continue;
 				const rawKey = fullKey.slice(listPrefix.length);
 				const key = normalizeKey(rawKey);
@@ -131,6 +134,11 @@ export class S3Backend implements Backend {
 		if (body !== undefined) req.body = body;
 		return this.http(req);
 	}
+}
+
+/** AWS form-encodes listed keys (space as "+", "+" as "%2B"); Garage and MinIO percent-encode the space. */
+function decodeListedKey(key: string): string {
+	return decodeURIComponent(key.replace(/\+/g, " "));
 }
 
 interface SignInput {

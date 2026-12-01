@@ -98,6 +98,24 @@ export function ancestorDirs(path: string): string[] {
 	return parts.map((_, i) => parts.slice(0, i + 1).join("/"));
 }
 
+/** The two DataAdapter calls removeEmptyDirs needs. */
+export interface DirAdapter {
+	list(dir: string): Promise<{ files: string[]; folders: string[] }>;
+	rmdir(dir: string, recursive: boolean): Promise<void>;
+}
+
+/**
+ * Remove `dir`, then its parents, while they are empty on disk. Only the disk listing counts: the vault
+ * index never shows dot-entries (.git, .DS_Store), and on mobile rmdir is recursive whatever it is told.
+ */
+export async function removeEmptyDirs(adapter: DirAdapter, dir: string): Promise<void> {
+	for (; dir; dir = parentDir(dir)) {
+		const listing = await adapter.list(dir);
+		if (listing.files.length > 0 || listing.folders.length > 0) return;
+		await adapter.rmdir(dir, false);
+	}
+}
+
 /** Canonical form used to match the same file across devices and servers. */
 export function normalizeKey(path: string): string {
 	return path.normalize("NFC").replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/^\/+|\/+$/g, "");

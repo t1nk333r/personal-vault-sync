@@ -2,7 +2,7 @@ import type { WebDavConfig } from "../config";
 import { basicAuth, expectStatus, HttpClient, HttpResponse, responseText } from "../http";
 import { ancestorDirs, encodePath, normalizeKey, runPool } from "../util";
 import type { Backend, RemoteEntry, XmlParser } from "./types";
-import { childElements, childText, descendants } from "./xml";
+import { childElements, childText, descendants, documentRoot } from "./xml";
 
 const PROPFIND_BODY =
 	'<?xml version="1.0" encoding="utf-8"?>' +
@@ -148,8 +148,9 @@ export class WebDavBackend implements Backend {
 			body: PROPFIND_BODY,
 		});
 		if (res.status === 404) return null;
-		expectStatus(res, [207], `Listing ${path || "/"}`);
-		const doc = this.parseXml(responseText(res));
+		const what = `Listing ${path || "/"}`;
+		expectStatus(res, [207], what);
+		const doc = documentRoot(this.parseXml(responseText(res)), "multistatus", what);
 		const items: DavItem[] = [];
 		for (const response of descendants(doc, "response")) {
 			const href = childText(response, "href");

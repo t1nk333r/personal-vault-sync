@@ -1,6 +1,6 @@
 import { App, normalizePath, TFile, TFolder } from "obsidian";
 import type { LocalEntry, LocalFs } from "./engine";
-import { ancestorDirs, normalizeKey, parentDir } from "./util";
+import { ancestorDirs, normalizeKey, parentDir, removeEmptyDirs } from "./util";
 
 export interface VaultFsOptions {
 	/** Also list files inside the config folder (Obsidian hides it from the vault index). */
@@ -84,7 +84,13 @@ export class VaultFs implements LocalFs {
 		// trashFile (1.6.6+) honours the user's "deleted files" preference; older apps get the system trash.
 		if (typeof fileManager.trashFile === "function") await fileManager.trashFile(file);
 		else await vault.trash(file, true);
-		await this.removeEmptyFolders(parentDir(path));
+		// Remote folder renames would otherwise leave empty folders behind on every other device. The file
+		// is already gone, so a failure here is not a sync error.
+		try {
+			await removeEmptyDirs(vault.adapter, parentDir(path));
+		} catch (e) {
+			console.warn(`Personal Vault Sync: could not remove empty folders above ${path}`, e);
+		}
 	}
 
 	private ensureFolder(dir: string): Promise<void> {
@@ -129,16 +135,6 @@ export class VaultFs implements LocalFs {
 		for (const sub of listing.folders) {
 			const name = sub.slice(sub.lastIndexOf("/") + 1);
 			if (name !== "node_modules" && name !== ".git") await this.walk(sub, out);
-		}
-	}
-
-	/** Remote folder renames would otherwise leave empty folders behind on every other device. */
-	private async removeEmptyFolders(dir: string): Promise<void> {
-		while (dir) {
-			const folder = this.app.vault.getAbstractFileByPath(dir);
-			if (!(folder instanceof TFolder) || folder.children.length > 0) return;
-			await this.app.vault.delete(folder);
-			dir = parentDir(dir);
 		}
 	}
 }
