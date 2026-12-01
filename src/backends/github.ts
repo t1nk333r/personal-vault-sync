@@ -1,6 +1,6 @@
 import type { GitHubConfig } from "../config";
 import { trimSlashes } from "../config";
-import { expectStatus, HttpClient, HttpError, HttpResponse, responseJson, responseText } from "../http";
+import { expectStatus, HttpClient, HttpError, HttpResponse, rateLimitOf, responseJson, responseText } from "../http";
 import { base64Encode, concatBytes, normalizeKey, sha1Hex, utf8 } from "../util";
 import type { Backend, RemoteEntry } from "./types";
 
@@ -12,11 +12,22 @@ interface TreeChange {
 }
 
 /**
+ * Blobs uploaded in this app session but perhaps not yet in a commit, per repository. Blob SHAs are content
+ * hashes, so after a failed commit the next sync stages the same blobs again without re-uploading them.
+ */
+const uploadedBlobs = new Map<string, Set<string>>();
+
+/**
  * A GitHub repository branch, driven through the Git Data API (no git binary needed on mobile).
- * Revs are git blob SHAs. Each sync pass becomes one commit, applied in flush().
+ * Revs are git blob SHAs. Changes are staged and committed in flush(), every `commitEvery` files.
  */
 export class GitHubBackend implements Backend {
 	readonly batching = true;
+	/**
+	 * Commit every 50 files: GitHub allows about 80 content-creating requests a minute, so a large first upload
+	 * is cut short by its rate limit, and what was committed before that is kept.
+	 */
+	readonly commitEvery = 50;
 	private readonly api: string;
 	private readonly prefix: string;
 	private headCommit: string | null = null;
@@ -25,6 +36,8 @@ export class GitHubBackend implements Backend {
 	/** First upload into an empty repository; the other uploads of that sync wait for it. */
 	private bootstrap: Promise<string> | null = null;
 	private modes = new Map<string, string>();
+	/** Every blob in the listed tree, which needs no upload. */
+	private treeBlobs = new Set<string>();
 	private staged: TreeChange[] = [];
 
 	constructor(
@@ -39,6 +52,7 @@ export class GitHubBackend implements Backend {
 	async list(): Promise<Map<string, RemoteEntry>> {
 		this.staged = [];
 		this.modes.clear();
+		this.treeBlobs.clear();
 		this.bootstrap = null;
 		const out = new Map<string, RemoteEntry>();
 		const ref = await this.call("GET", `/git/ref/heads/${encodeBranch(this.cfg.branch)}`);
@@ -58,6 +72,7 @@ export class GitHubBackend implements Backend {
 		if (tree.truncated) throw new Error("Repository tree is too large for GitHub's listing API");
 		const listPrefix = this.prefix ? this.prefix + "/" : "";
 		for (const item of tree.tree as { path: string; mode: string; type: string; sha: string; size?: number }[]) {
+			if (item.type === "blob") this.treeBlobs.add(item.sha);
 			// Skip folders, submodules and symlinks.
 			if (item.type !== "blob" || item.mode === "120000" || !item.path.startsWith(listPrefix)) continue;
 			const rawKey = item.path.slice(listPrefix.length);
@@ -81,8 +96,13 @@ export class GitHubBackend implements Backend {
 			}
 			await this.bootstrap;
 		}
-		const res = await this.call("POST", "/git/blobs", { content: base64Encode(data), encoding: "base64" });
-		const sha: string = responseJson(expectStatus(res, [201], `Uploading ${key}`)).sha;
+		let sha = await this.revFor(data);
+		const uploaded = this.uploadedBlobs();
+		if (!this.treeBlobs.has(sha) && !uploaded.has(sha)) {
+			const res = await this.call("POST", "/git/blobs", { content: base64Encode(data), encoding: "base64" });
+			sha = responseJson(expectStatus(res, [201], `Uploading ${key}`)).sha;
+			uploaded.add(sha);
+		}
 		this.staged.push({ path: this.repoPath(prev?.raw ?? key), mode: this.modes.get(key) ?? "100644", type: "blob", sha });
 		return sha;
 	}
@@ -100,7 +120,10 @@ export class GitHubBackend implements Backend {
 
 		const treeBody: Record<string, unknown> = { tree: changes };
 		if (this.baseTree) treeBody.base_tree = this.baseTree;
-		const tree = responseJson(expectStatus(await this.call("POST", "/git/trees", treeBody), [201], "Creating tree"));
+		const treeRes = await this.call("POST", "/git/trees", treeBody);
+		// GitHub may have dropped uploaded blobs that no commit used; upload them again next time.
+		if (treeRes.status !== 201) uploadedBlobs.delete(this.repoKey());
+		const tree = responseJson(expectStatus(treeRes, [201], "Creating tree"));
 
 		const message = `${this.commitLabel}: vault sync (${added} updated, ${removed} deleted)`;
 		const commitRes = await this.call("POST", "/git/commits", {
@@ -113,7 +136,8 @@ export class GitHubBackend implements Backend {
 		const refRes = this.headCommit
 			? await this.call("PATCH", `/git/refs/heads/${encodeBranch(this.cfg.branch)}`, { sha: commit.sha, force: false })
 			: await this.call("POST", "/git/refs", { ref: `refs/heads/${this.cfg.branch}`, sha: commit.sha });
-		if (refRes.status === 422) {
+		// Other 422s, such as branch protection, keep GitHub's own message.
+		if (refRes.status === 422 && /not a fast.forward|already exists/i.test(responseText(refRes))) {
 			throw new HttpError(422, "The branch changed on GitHub during sync (another device pushed); it will retry next sync");
 		}
 		expectStatus(refRes, [200, 201], "Updating branch");
@@ -148,6 +172,17 @@ export class GitHubBackend implements Backend {
 		return body.content.sha;
 	}
 
+	private uploadedBlobs(): Set<string> {
+		let set = uploadedBlobs.get(this.repoKey());
+		if (!set) uploadedBlobs.set(this.repoKey(), (set = new Set()));
+		return set;
+	}
+
+	/** GitHub owner and repository names are case-insensitive. */
+	private repoKey(): string {
+		return `${this.cfg.owner}/${this.cfg.repo}`.toLowerCase();
+	}
+
 	private repoPath(key: string): string {
 		return this.prefix ? `${this.prefix}/${key}` : key;
 	}
@@ -165,9 +200,8 @@ export class GitHubBackend implements Backend {
 			},
 			...(json !== undefined ? { body: JSON.stringify(json) } : {}),
 		});
-		if (res.status === 403 && res.headers["x-ratelimit-remaining"] === "0") {
-			throw new HttpError(403, "GitHub API rate limit reached; sync will resume later", responseText(res));
-		}
+		const limited = rateLimitOf(res);
+		if (limited) throw limited;
 		return res;
 	}
 }

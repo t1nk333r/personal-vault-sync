@@ -70,7 +70,7 @@ async function main(): Promise<void> {
 	];
 	for (const [key, path, contentType] of files) {
 		const data = new Uint8Array(readFileSync(path));
-		await site.put(key, data.buffer, undefined, contentType);
+		await site.put(key, data.buffer, undefined, { contentType, overwrite: true });
 		console.log(`Uploaded ${key} (${(data.length / 1024).toFixed(1)} KB)`);
 	}
 	console.log(

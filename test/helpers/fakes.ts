@@ -1,6 +1,7 @@
 // In-memory stand-ins for the vault and the remote, so the engine can be tested without Obsidian or a server.
 
 import type { Backend, RemoteEntry } from "../../src/backends/types";
+import { changedDuringSync } from "../../src/http";
 import { EPOCH_KEY, syncOnce, type LocalEntry, type LocalFs, type SyncRequest, type SyncState } from "../../src/engine";
 import { fromUtf8, utf8 } from "../../src/util";
 
@@ -55,13 +56,18 @@ export class MemoryVault implements LocalFs {
 	}
 }
 
-/** Revs are a global counter, like ETags: they change on every write, even of identical bytes. */
+/**
+ * Revs are a global counter, like ETags: they change on every write, even of identical bytes. Writes are
+ * conditional on `prev`, as on S3, WebDAV and CouchDB. `beforeWrite` runs first, to land another device's
+ * write in the middle of a sync.
+ */
 export class MemoryRemote implements Backend {
 	readonly files = new Map<string, { data: Uint8Array; rev: string }>();
 	readonly calls: string[] = [];
 	private counter = 0;
 	failPut = new Set<string>();
 	failDelete = new Set<string>();
+	beforeWrite?: (key: string) => void;
 
 	constructor(readonly batching = false) {}
 
@@ -91,17 +97,22 @@ export class MemoryRemote implements Backend {
 		return f.data.slice().buffer;
 	}
 
-	async put(key: string, data: ArrayBuffer): Promise<string> {
+	async put(key: string, data: ArrayBuffer, prev?: RemoteEntry): Promise<string> {
 		this.calls.push(`put ${key}`);
+		this.beforeWrite?.(key);
 		if (this.failPut.has(key)) throw new Error(`cannot upload ${key}`);
+		if (this.files.get(key)?.rev !== prev?.rev) throw changedDuringSync(key);
 		const rev = this.nextRev();
 		this.files.set(key, { data: new Uint8Array(data.slice(0)), rev });
 		return rev;
 	}
 
-	async delete(key: string): Promise<void> {
+	async delete(key: string, prev: RemoteEntry): Promise<void> {
 		this.calls.push(`delete ${key}`);
+		this.beforeWrite?.(key);
 		if (this.failDelete.has(key)) throw new Error(`cannot delete ${key}`);
+		const current = this.files.get(key);
+		if (current && current.rev !== prev.rev) throw changedDuringSync(key);
 		this.files.delete(key);
 	}
 
@@ -112,18 +123,20 @@ export class MemoryRemote implements Backend {
 
 /**
  * A batching remote: put/delete are staged and only become visible in flush(), like the GitHub backend.
- * Set `failFlush` to simulate a rejected commit.
+ * Set `failFlushFrom` to reject commits from that one on (1 = the first).
  */
 export class BatchingRemote extends MemoryRemote {
 	private staged: (() => void)[] = [];
-	failFlush = false;
+	private flushes = 0;
+	failFlushFrom = 0;
 
-	constructor() {
+	constructor(readonly commitEvery?: number) {
 		super(true);
 	}
 
 	override async put(key: string, data: ArrayBuffer): Promise<string> {
 		this.calls.push(`put ${key}`);
+		this.beforeWrite?.(key);
 		if (this.failPut.has(key)) throw new Error(`cannot upload ${key}`);
 		const entry = { data: new Uint8Array(data.slice(0)), rev: this.nextRev() };
 		this.staged.push(() => this.files.set(key, entry));
@@ -139,7 +152,7 @@ export class BatchingRemote extends MemoryRemote {
 		this.calls.push("flush");
 		const ops = this.staged;
 		this.staged = [];
-		if (this.failFlush) throw new Error("commit rejected");
+		if (this.failFlushFrom && ++this.flushes >= this.failFlushFrom) throw new Error("commit rejected");
 		for (const op of ops) op();
 	}
 }
@@ -159,8 +172,8 @@ export class CaseInsensitiveRemote extends MemoryRemote {
 		return super.get(this.find(key));
 	}
 
-	override async put(key: string, data: ArrayBuffer): Promise<string> {
-		return super.put(this.find(key), data);
+	override async put(key: string, data: ArrayBuffer, prev?: RemoteEntry): Promise<string> {
+		return super.put(this.find(key), data, prev);
 	}
 
 	override async delete(key: string): Promise<void> {

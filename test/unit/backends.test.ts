@@ -3,11 +3,12 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { CouchDbBackend } from "../../src/backends/couchdb";
+import { GitHubBackend } from "../../src/backends/github";
 import { S3Backend } from "../../src/backends/s3";
 import type { XmlParser } from "../../src/backends/types";
 import { WebDavBackend } from "../../src/backends/webdav";
 import { DEFAULT_SETTINGS } from "../../src/config";
-import type { HttpClient, HttpRequest, HttpResponse } from "../../src/http";
+import { RateLimited, type HttpClient, type HttpRequest, type HttpResponse } from "../../src/http";
 import { nodeParseXml } from "../helpers/node-http";
 
 function reply(status: number, body: string, headers: Record<string, string> = {}): HttpResponse {
@@ -87,14 +88,25 @@ describe("S3 listing", () => {
 	});
 });
 
-describe("WebDAV listing", () => {
-	const DAV = { url: "https://dav.example.com/remote.php/dav/files/me/Vault", username: "me", password: "not-a-secret" };
-	const multistatus = (responses: string) => `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">${responses}</d:multistatus>`;
-	const file = (name: string) =>
-		`<d:response><d:href>/remote.php/dav/files/me/Vault/${name}</d:href><d:propstat><d:prop><d:resourcetype/>` +
-		`<d:getetag>"e-${name}"</d:getetag><d:getcontentlength>1</d:getcontentlength></d:prop>` +
-		"<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>";
+const DAV = { url: "https://dav.example.com/remote.php/dav/files/me/Vault", username: "me", password: "not-a-secret" };
+const DAV_ROOT = "/remote.php/dav/files/me/Vault/";
+const MODIFIED = "Tue, 01 Dec 2026 10:00:00 GMT";
 
+function multistatus(responses: string): string {
+	return `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">${responses}</d:multistatus>`;
+}
+
+/** One file in a multistatus; an empty etag leaves it out, as servers without ETags do. */
+function file(name: string, etag = `"e-${name}"`): string {
+	const version = etag ? `<d:getetag>${etag}</d:getetag>` : `<d:getlastmodified>${MODIFIED}</d:getlastmodified>`;
+	return (
+		`<d:response><d:href>${DAV_ROOT}${name}</d:href><d:propstat><d:prop><d:resourcetype/>` +
+		`${version}<d:getcontentlength>1</d:getcontentlength></d:prop>` +
+		"<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+	);
+}
+
+describe("WebDAV listing", () => {
 	test("reads a multistatus listing", async () => {
 		const { http } = server(() => reply(207, multistatus(file("a.md") + file("b.md"))));
 		assert.deepEqual([...(await new WebDavBackend(DAV, http, nodeParseXml).list()).keys()], ["a.md", "b.md"]);
@@ -144,5 +156,302 @@ describe("CouchDB listing", () => {
 		assert.equal(keys.length, 2501);
 		assert.equal(new Set(keys).size, 2501);
 		assert.equal(keys[keys.length - 1], "🗂️ last.md");
+	});
+});
+
+/** How a scripted server treats If-Match / If-None-Match: Garage accepts and ignores them. */
+type Conditions = "enforce" | "ignore" | "reject" | "unsupported";
+
+/** Whether a write may go ahead under `conditions`; otherwise the error status the server answers with. */
+function precondition(conditions: Conditions, req: HttpRequest, current: string | undefined): number | null {
+	const ifMatch = req.headers?.["If-Match"];
+	const ifNoneMatch = req.headers?.["If-None-Match"];
+	if (ifMatch === undefined && ifNoneMatch === undefined) return null;
+	if (conditions === "unsupported") return 501;
+	const met = ifNoneMatch !== undefined ? current === undefined : current === ifMatch;
+	return conditions === "reject" || (conditions === "enforce" && !met) ? 412 : null;
+}
+
+const conditionHeaders = (req: HttpRequest) =>
+	Object.fromEntries(Object.entries(req.headers ?? {}).filter(([name]) => /^If-/.test(name)));
+
+/** A one-bucket S3 server that keeps only ETags. `afterHead` runs after each HEAD, to land a race. */
+function s3Store(conditions: Conditions, objects: Record<string, string> = {}) {
+	const store = new Map(Object.entries(objects));
+	let version = 0;
+	const s = {
+		store,
+		afterHead: undefined as (() => void) | undefined,
+		...server((req) => {
+			const key = decodeURIComponent(new URL(req.url).pathname.replace(/^\/vault\//, ""));
+			const current = store.get(key);
+			if (req.method === "HEAD") {
+				const res = current === undefined ? reply(404, "") : reply(200, "", { etag: current });
+				s.afterHead?.();
+				return res;
+			}
+			const refused = precondition(conditions, req, current);
+			if (refused) return reply(refused, `<Error><Code>${refused === 412 ? "PreconditionFailed" : "NotImplemented"}</Code></Error>`);
+			if (req.method === "DELETE") {
+				store.delete(key);
+				return reply(204, "");
+			}
+			const etag = `"v${++version}"`;
+			store.set(key, etag);
+			return reply(200, "", { etag });
+		}),
+	};
+	return s;
+}
+
+describe("S3 conditional writes", () => {
+	const data = new Uint8Array([1]).buffer;
+	const listed = (rev: string) => ({ rev, size: 1 });
+
+	test("a new file is written only if the key is still free", async () => {
+		const { http, requests, store } = s3Store("enforce");
+		assert.equal(await new S3Backend(S3, http, nodeParseXml).put("a.md", data), '"v1"');
+		assert.deepEqual(requests.map((r) => r.method), ["PUT"]);
+		assert.deepEqual(conditionHeaders(requests[0]), { "If-None-Match": "*" });
+
+		store.set("b.md", '"other"');
+		await assert.rejects(new S3Backend(S3, http, nodeParseXml).put("b.md", data), /changed on the server during sync/);
+		assert.equal(store.get("b.md"), '"other"');
+	});
+
+	test("an overwrite checks the listed ETag, then writes with If-Match", async () => {
+		const { http, requests } = s3Store("enforce", { "a.md": '"e1"' });
+		assert.equal(await new S3Backend(S3, http, nodeParseXml).put("a.md", data, listed('"e1"')), '"v1"');
+		assert.deepEqual(requests.map((r) => r.method), ["HEAD", "PUT"]);
+		assert.deepEqual(conditionHeaders(requests[1]), { "If-Match": '"e1"' });
+	});
+
+	test("does not overwrite or delete a changed object where the server ignores If-Match", async () => {
+		const { http, requests, store } = s3Store("ignore", { "a.md": '"e2"' });
+		const s3 = new S3Backend(S3, http, nodeParseXml);
+		await assert.rejects(s3.put("a.md", data, listed('"e1"')), /changed on the server during sync/);
+		await assert.rejects(s3.delete("a.md", listed('"e1"')), /changed on the server during sync/);
+		assert.deepEqual(requests.map((r) => r.method), ["HEAD", "HEAD"]);
+		assert.equal(store.get("a.md"), '"e2"');
+	});
+
+	test("matches the listed ETag however the server quotes it", async () => {
+		const { http, requests } = s3Store("ignore", { "a.md": "e1" });
+		await new S3Backend(S3, http, nodeParseXml).put("a.md", data, listed('"e1"'));
+		assert.deepEqual(requests.map((r) => r.method), ["HEAD", "PUT"]);
+	});
+
+	test("a write landing between the check and the upload is caught by If-Match", async () => {
+		const s = s3Store("enforce", { "a.md": '"e1"' });
+		s.afterHead = () => {
+			s.store.set("a.md", '"other"');
+			s.afterHead = undefined;
+		};
+		await assert.rejects(new S3Backend(S3, s.http, nodeParseXml).put("a.md", data, listed('"e1"')), /changed on the server during sync/);
+		assert.equal(s.store.get("a.md"), '"other"');
+	});
+
+	test("a server that refuses conditions the object meets is written without them from then on", async () => {
+		for (const conditions of ["reject", "unsupported"] as const) {
+			const { http, requests } = s3Store(conditions, { "a.md": '"e1"' });
+			const s3 = new S3Backend(S3, http, nodeParseXml);
+			assert.equal(await s3.put("a.md", data, listed('"e1"')), '"v1"');
+			await s3.put("b.md", data);
+			const puts = requests.filter((r) => r.method === "PUT").map(conditionHeaders);
+			assert.deepEqual(puts, [{ "If-Match": '"e1"' }, {}, {}], conditions);
+		}
+	});
+
+	test("AWS's conflict for concurrent conditional writes is reported as a change", async () => {
+		const { http } = server(() => reply(409, "<Error><Code>ConditionalRequestConflict</Code></Error>"));
+		await assert.rejects(new S3Backend(S3, http, nodeParseXml).put("a.md", data), /changed on the server during sync/);
+	});
+
+	test("an object deleted since the listing is not deleted again or recreated by an edit", async () => {
+		const { http, requests, store } = s3Store("enforce");
+		const s3 = new S3Backend(S3, http, nodeParseXml);
+		await s3.delete("a.md", listed('"e1"'));
+		await assert.rejects(s3.put("a.md", data, listed('"e1"')), /changed on the server during sync/);
+		assert.deepEqual(requests.map((r) => r.method), ["HEAD", "HEAD"]);
+		assert.equal(store.size, 0);
+	});
+
+	test("publishing a website replaces objects without conditions", async () => {
+		const { http, requests } = s3Store("enforce", { "index.html": '"old"' });
+		await new S3Backend(S3, http, nodeParseXml).put("index.html", data, undefined, { contentType: "text/html", overwrite: true });
+		assert.deepEqual(requests.map((r) => r.method), ["PUT"]);
+		assert.deepEqual(conditionHeaders(requests[0]), {});
+		assert.equal(requests[0].headers?.["Content-Type"], "text/html");
+	});
+});
+
+/** A WebDAV folder that keeps ETags only ("" = the server reports none). `afterPut` runs after each PUT. */
+function davStore(conditions: Conditions, files: Record<string, string> = {}) {
+	const store = new Map(Object.entries(files));
+	let version = 0;
+	const s = {
+		store,
+		afterPut: undefined as (() => void) | undefined,
+		putEtag: true,
+		...server((req) => {
+			const name = decodeURIComponent(new URL(req.url).pathname.slice(DAV_ROOT.length));
+			const current = store.get(name);
+			if (req.method === "MKCOL") return reply(405, "");
+			if (req.method === "PROPFIND") return current === undefined ? reply(404, "") : reply(207, multistatus(file(name, current)));
+			const refused = precondition(conditions, req, current);
+			if (refused) return reply(refused, "");
+			if (req.method === "DELETE") {
+				store.delete(name);
+				return reply(204, "");
+			}
+			const etag = current === "" ? "" : `"v${++version}"`;
+			store.set(name, etag);
+			const res = reply(201, "", etag && s.putEtag ? { etag } : {});
+			s.afterPut?.();
+			return res;
+		}),
+	};
+	return s;
+}
+
+describe("WebDAV conditional writes", () => {
+	const data = new Uint8Array([1]).buffer;
+	const listed = (rev: string) => ({ rev, size: 1 });
+	const methods = (requests: HttpRequest[]) => requests.map((r) => `${r.method}${r.headers?.Depth ? ` ${r.headers.Depth}` : ""}`);
+
+	test("a new file is written only if the name is still free, an overwrite only if it is unchanged", async () => {
+		const { http, requests } = davStore("enforce", { "a.md": '"e1"' });
+		const dav = new WebDavBackend(DAV, http, nodeParseXml);
+		assert.equal(await dav.put("b.md", data), '"v1"');
+		assert.equal(await dav.put("a.md", data, listed('"e1"')), '"v2"');
+		assert.deepEqual(methods(requests), ["PUT", "PROPFIND 0", "PROPFIND 0", "PUT", "PROPFIND 0"]);
+		assert.deepEqual(conditionHeaders(requests[0]), { "If-None-Match": "*" });
+		assert.deepEqual(conditionHeaders(requests[3]), { "If-Match": '"e1"' });
+	});
+
+	test("does not overwrite or delete a changed file where the server ignores If-Match", async () => {
+		const { http, requests, store } = davStore("ignore", { "a.md": '"e2"' });
+		const dav = new WebDavBackend(DAV, http, nodeParseXml);
+		await assert.rejects(dav.put("a.md", data, listed('"e1"')), /changed on the server during sync/);
+		await assert.rejects(dav.delete("a.md", listed('"e1"')), /changed on the server during sync/);
+		assert.deepEqual(methods(requests), ["PROPFIND 0", "PROPFIND 0"]);
+		assert.equal(store.get("a.md"), '"e2"');
+	});
+
+	test("files without an ETag are checked by date and size, and written without If-Match", async () => {
+		const { http, requests } = davStore("enforce", { "a.md": "" });
+		const dav = new WebDavBackend(DAV, http, nodeParseXml);
+		await assert.rejects(dav.put("a.md", data, listed("Mon, 30 Nov 2026 09:00:00 GMT|1")), /changed on the server/);
+		assert.equal(await dav.put("a.md", data, listed(`${MODIFIED}|1`)), `${MODIFIED}|1`);
+		assert.deepEqual(conditionHeaders(requests.find((r) => r.method === "PUT")!), {});
+	});
+
+	test("a server that refuses conditions the file meets is written without them from then on", async () => {
+		const { http, requests } = davStore("reject", { "a.md": '"e1"' });
+		const dav = new WebDavBackend(DAV, http, nodeParseXml);
+		assert.equal(await dav.put("a.md", data, listed('"e1"')), '"v1"');
+		await dav.put("b.md", data);
+		const puts = requests.filter((r) => r.method === "PUT").map(conditionHeaders);
+		assert.deepEqual(puts, [{ "If-Match": '"e1"' }, {}, {}]);
+	});
+
+	test("a 412 for a file that did change is reported, not retried", async () => {
+		const { http, requests, store } = davStore("enforce", { "a.md": '"other"' });
+		await assert.rejects(new WebDavBackend(DAV, http, nodeParseXml).put("a.md", data), /changed on the server during sync/);
+		assert.deepEqual(methods(requests), ["PUT", "PROPFIND 0"]);
+		assert.equal(store.get("a.md"), '"other"');
+	});
+
+	test("does not take on the rev of another device's write that lands right after the upload", async () => {
+		const s = davStore("enforce", { "a.md": '"e1"' });
+		s.afterPut = () => s.store.set("a.md", '"other"');
+		assert.equal(await new WebDavBackend(DAV, s.http, nodeParseXml).put("a.md", data, listed('"e1"')), "");
+	});
+
+	test("without a PUT ETag, a size other than what was written means another write landed", async () => {
+		const s = davStore("enforce", { "a.md": '"e1"' });
+		s.putEtag = false;
+		s.afterPut = () => s.store.set("a.md", '"other"');
+		const written = new Uint8Array([1, 2, 3]).buffer;
+		assert.equal(await new WebDavBackend(DAV, s.http, nodeParseXml).put("a.md", written, listed('"e1"')), "");
+	});
+});
+
+/**
+ * A repository on GitHub's Git Data API: one branch whose tree starts with `files` (path -> content).
+ * `refStatus` answers the branch update, to stand in for another device's push or branch protection.
+ */
+function gitHubRepo(files: Record<string, string>) {
+	const repo = { refStatus: 200, refMessage: "" };
+	const requests: HttpRequest[] = [];
+	let ids = 0;
+	const http: HttpClient = async (req) => {
+		requests.push(req);
+		const path = new URL(req.url).pathname.replace(/^\/repos\/[^/]+\/[^/]+/, "");
+		const route = `${req.method} ${path}`;
+		if (route === "GET /git/ref/heads/main") return reply(200, JSON.stringify({ object: { sha: "c0" } }));
+		if (route === "GET /git/commits/c0") return reply(200, JSON.stringify({ tree: { sha: "t0" } }));
+		if (route === "GET /git/trees/t0") {
+			const tree = await Promise.all(
+				Object.entries(files).map(async ([p, text]) => ({ path: p, mode: "100644", type: "blob", sha: await blobSha(text) })),
+			);
+			return reply(200, JSON.stringify({ tree, truncated: false }));
+		}
+		if (route === "POST /git/blobs") return reply(201, JSON.stringify({ sha: await blobSha(atob(JSON.parse(String(req.body)).content)) }));
+		if (route === "POST /git/trees" || route === "POST /git/commits") return reply(201, JSON.stringify({ sha: `n${++ids}` }));
+		if (route === "PATCH /git/refs/heads/main") return reply(repo.refStatus, JSON.stringify({ message: repo.refMessage }));
+		return reply(404, "{}");
+	};
+	return { repo, requests, http };
+}
+
+const blobSha = (text: string) => new GitHubBackend(GH, server(() => reply(500, "")).http).revFor(utf8Buffer(text));
+const utf8Buffer = (text: string) => new TextEncoder().encode(text).buffer as ArrayBuffer;
+const GH = { ...DEFAULT_SETTINGS.github, token: "not-a-token", owner: "someone", repo: "vault" };
+const blobUploads = (requests: HttpRequest[]) => requests.filter((r) => r.method === "POST" && r.url.endsWith("/git/blobs")).length;
+
+describe("GitHub", () => {
+	test("uploads only blobs the repository does not have, and not again after a failed commit", async () => {
+		const cfg = { ...GH, repo: "blob-reuse" };
+		const { http, requests, repo } = gitHubRepo({ "old.md": "same" });
+		const first = new GitHubBackend(cfg, http);
+		await first.list();
+		await first.put("copy.md", utf8Buffer("same"));
+		assert.equal(blobUploads(requests), 0, "the tree already holds this content");
+		await first.put("new.md", utf8Buffer("fresh"));
+		assert.equal(blobUploads(requests), 1);
+
+		repo.refStatus = 422;
+		repo.refMessage = "Update is not a fast forward";
+		await assert.rejects(first.flush(), /branch changed on GitHub during sync/);
+
+		const retry = new GitHubBackend({ ...cfg, repo: "Blob-Reuse" }, http);
+		await retry.list();
+		await retry.put("new.md", utf8Buffer("fresh"));
+		assert.equal(blobUploads(requests), 1, "uploaded earlier in this session");
+	});
+
+	test("a protected branch keeps GitHub's own reason", async () => {
+		const { http, repo } = gitHubRepo({});
+		const gh = new GitHubBackend({ ...GH, repo: "protected" }, http);
+		await gh.list();
+		await gh.put("a.md", utf8Buffer("a"));
+		repo.refStatus = 422;
+		repo.refMessage = "Changes must be made through a pull request.";
+		await assert.rejects(gh.flush(), /Updating branch failed: HTTP 422 .*Changes must be made through a pull request/);
+	});
+
+	test("a rate limit stops with RateLimited, not a credentials error", async () => {
+		const secondary = server(() =>
+			reply(403, JSON.stringify({ message: "You have exceeded a secondary rate limit. Please wait a few minutes before you try again." }), { "retry-after": "90" }),
+		);
+		await assert.rejects(new GitHubBackend(GH, secondary.http).list(), (e: Error) => {
+			assert.ok(e instanceof RateLimited);
+			assert.equal(e.retryAfterSeconds, 90);
+			assert.doesNotMatch(e.message, /credentials|token/);
+			return true;
+		});
+		await assert.rejects(new GitHubBackend(GH, server(() => reply(429, "")).http).list(), RateLimited);
+		await assert.rejects(new GitHubBackend(GH, server(() => reply(401, '{"message":"Bad credentials"}')).http).list(), /check the credentials/);
 	});
 });

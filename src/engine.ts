@@ -2,6 +2,7 @@
 // end of the last successful sync. Pure logic over two small interfaces, so it is tested without Obsidian.
 
 import type { Backend, RemoteEntry } from "./backends/types";
+import { RateLimited } from "./http";
 import { conflictPath, errorMessage, fromUtf8, randomHex, runPool, sha256Hex, toArrayBuffer } from "./util";
 
 export interface LocalEntry {
@@ -60,6 +61,8 @@ export interface SyncResult {
 	stateReset: boolean;
 	/** The history was dropped because the remote was wiped and re-uploaded since the last sync. */
 	remoteReplaced: boolean;
+	/** The server is rate-limiting: sync stopped early and should not run again for this many seconds. */
+	waitSeconds?: number;
 }
 
 /** Sync refused to run because it looked destructive; nothing was changed. */
@@ -103,8 +106,8 @@ interface Action {
 interface Update {
 	key: string;
 	record: FileRecord | null;
-	/** Only valid after backend.flush() succeeds. */
-	flush: boolean;
+	/** Waits in a batching backend's staging area; only valid once backend.flush() commits it. */
+	staged: boolean;
 	outcome?: Outcome;
 }
 
@@ -229,6 +232,16 @@ export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; 
 	const updates: Update[] = [];
 	const reserved = new Set<string>();
 	const batching = backend.batching;
+	// A rate limit stops the run: every further request would only prolong the server's penalty.
+	let halted = false;
+	const fail = (path: string, e: unknown, prefix = "") => {
+		if (e instanceof RateLimited) {
+			if (halted) return;
+			result.waitSeconds = e.retryAfterSeconds ?? 60;
+			halted = true;
+		}
+		result.errors.push({ path, message: prefix + errorMessage(e) });
+	};
 
 	// A remote without a (readable) marker gets one now, before any file changes.
 	let epoch: { id: string; rev: string } | undefined = marker ?? undefined;
@@ -239,7 +252,7 @@ export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; 
 			epoch = { id: created.id, rev: await backend.put(EPOCH_KEY, toArrayBuffer(JSON.stringify(created)), markerEntry) };
 			epochWritten = true;
 		} catch (e) {
-			result.errors.push({ path: EPOCH_KEY, message: `Could not mark this copy of the remote: ${errorMessage(e)}` });
+			fail(EPOCH_KEY, e, "Could not mark this copy of the remote: ");
 		}
 	}
 	let done = 0;
@@ -248,10 +261,10 @@ export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; 
 	const run = async (a: Action): Promise<void> => {
 		switch (a.type) {
 			case "touch":
-				updates.push({ key: a.key, record: { ...a.snap!, mtime: a.local!.mtime, size: a.local!.size }, flush: false });
+				updates.push({ key: a.key, record: { ...a.snap!, mtime: a.local!.mtime, size: a.local!.size }, staged: false });
 				return;
 			case "forget":
-				updates.push({ key: a.key, record: null, flush: false });
+				updates.push({ key: a.key, record: null, staged: false });
 				return;
 			case "upload": {
 				const data = await local.read(a.key);
@@ -261,7 +274,7 @@ export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; 
 				updates.push({
 					key: a.key,
 					record: { rev, hash, mtime: a.local!.mtime, size: data.byteLength },
-					flush: batching,
+					staged: batching,
 					outcome: "uploaded",
 				});
 				return;
@@ -280,14 +293,14 @@ export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; 
 				updates.push({
 					key: a.key,
 					record: { rev: a.remote!.rev, hash: await sha256Hex(data), mtime: written.mtime, size: data.byteLength },
-					flush: false,
+					staged: false,
 					outcome: "downloaded",
 				});
 				return;
 			}
 			case "deleteRemote":
 				await backend.delete(a.key, a.remote!);
-				updates.push({ key: a.key, record: null, flush: batching, outcome: "deletedRemote" });
+				updates.push({ key: a.key, record: null, staged: batching, outcome: "deletedRemote" });
 				return;
 			case "deleteLocal":
 				if (!sameStat(await local.stat(a.key), a.local)) {
@@ -295,7 +308,7 @@ export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; 
 					return;
 				}
 				await local.delete(a.key);
-				updates.push({ key: a.key, record: null, flush: false, outcome: "deletedLocal" });
+				updates.push({ key: a.key, record: null, staged: false, outcome: "deletedLocal" });
 				return;
 			case "reconcile":
 				return reconcile(a);
@@ -308,7 +321,7 @@ export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; 
 		const localHash = await sha256Hex(localData);
 		const remote = a.remote!;
 		const adopt = () =>
-			updates.push({ key: a.key, record: { rev: remote.rev, hash: localHash, mtime: a.local!.mtime, size: localData.byteLength }, flush: false });
+			updates.push({ key: a.key, record: { rev: remote.rev, hash: localHash, mtime: a.local!.mtime, size: localData.byteLength }, staged: false });
 
 		if (backend.revFor && (await backend.revFor(localData)) === remote.rev) return void adopt();
 		const remoteData = await backend.get(a.key, remote);
@@ -322,13 +335,13 @@ export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; 
 		updates.push({
 			key: copy,
 			record: { rev: copyRev, hash: remoteHash, mtime: written.mtime, size: remoteData.byteLength },
-			flush: batching,
+			staged: batching,
 		});
 		const rev = await backend.put(a.key, localData, remote);
 		updates.push({
 			key: a.key,
 			record: { rev, hash: localHash, mtime: a.local!.mtime, size: localData.byteLength },
-			flush: batching,
+			staged: batching,
 			outcome: "conflicts",
 		});
 	};
@@ -345,12 +358,31 @@ export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; 
 	};
 
 	const step = async (a: Action): Promise<void> => {
-		try {
-			await run(a);
-		} catch (e) {
-			result.errors.push({ path: a.key, message: errorMessage(e) });
+		if (!halted) {
+			try {
+				await run(a);
+			} catch (e) {
+				fail(a.key, e);
+			}
 		}
 		req.onProgress?.(++done, total);
+	};
+
+	// A batching backend makes its staged changes real here; until then the remote is unchanged, so staged
+	// updates stay out of the snapshot. Long runs commit every `commitEvery` actions, so a failure late in a
+	// large first upload keeps what was committed before it.
+	let committed = !batching;
+	const commit = async (): Promise<void> => {
+		if (!batching || halted || !backend.flush) return;
+		try {
+			await backend.flush();
+		} catch (e) {
+			fail("(remote commit)", e);
+			halted = true;
+			return;
+		}
+		committed = true;
+		for (const u of updates) u.staged = false;
 	};
 
 	// Deletes go first. On a case-insensitive remote or vault, renaming todo.md to Todo.md is a delete of
@@ -367,29 +399,23 @@ export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; 
 	}
 	const heldBy = (a: Action) =>
 		a.type === "download" ? heldLocal.get(a.key.toLowerCase()) : a.type === "touch" || a.type === "forget" ? undefined : heldRemote.get(a.key.toLowerCase());
-	await runPool(pending.filter((a) => !isDelete(a)), req.concurrency ?? 4, async (a) => {
-		const old = heldBy(a);
-		if (old === undefined) return step(a);
-		result.skipped.push({ path: a.key, reason: `waits until "${old}" is deleted (the names differ only in letter case)` });
-		req.onProgress?.(++done, total);
-	});
-
-	// A batching backend makes its staged changes real here; if that fails the remote is unchanged,
-	// so only the purely local updates may enter the snapshot.
-	let flushed = !batching;
-	if (batching && backend.flush) {
-		try {
-			await backend.flush();
-			flushed = true;
-		} catch (e) {
-			result.errors.push({ path: "(remote commit)", message: errorMessage(e) });
-		}
+	const others = pending.filter((a) => !isDelete(a));
+	const perCommit = (batching && backend.commitEvery) || others.length;
+	for (let i = 0; i < others.length && !halted; i += perCommit) {
+		await runPool(others.slice(i, i + perCommit), req.concurrency ?? 4, async (a) => {
+			const old = heldBy(a);
+			if (old === undefined) return step(a);
+			result.skipped.push({ path: a.key, reason: `waits until "${old}" is deleted (the names differ only in letter case)` });
+			req.onProgress?.(++done, total);
+		});
+		if (i + perCommit < others.length) await commit();
 	}
+	await commit();
 
-	if (epochWritten && !flushed) epoch = undefined;
+	if (epochWritten && !committed) epoch = undefined;
 	const files: Record<string, FileRecord> = Object.fromEntries(snapshot);
 	for (const u of updates) {
-		if (u.flush && !flushed) continue;
+		if (u.staged) continue;
 		if (u.record) files[u.key] = u.record;
 		else delete files[u.key];
 		if (u.outcome) result[u.outcome].push(u.key);

@@ -17,6 +17,7 @@ import {
 	SetupParams,
 } from "./setup-uri";
 import { confirmDialog, promptText, SetupQrModal } from "./ui";
+import { RateLimited } from "./http";
 import { errorMessage } from "./util";
 
 /** Settings from `.env`, injected by the build (`{}` for a build without credentials). */
@@ -40,6 +41,8 @@ export default class VaultSyncPlugin extends Plugin {
 
 	private running = false;
 	private quietUntil = 0;
+	/** A rate-limiting server asked for a break until then; automatic syncs wait for it. */
+	private pausedUntil = 0;
 	private lastFinished = 0;
 	private lastStatus = "Not synced yet on this device.";
 	private lastAutoFailed = false;
@@ -114,6 +117,7 @@ export default class VaultSyncPlugin extends Plugin {
 			if (opts.manual) new Notice("Vault sync is already running.");
 			return;
 		}
+		if (!opts.manual && Date.now() < this.pausedUntil) return;
 		const problem = validateBackend(this.settings);
 		if (problem) {
 			if (opts.manual) new Notice(`Vault sync is not set up: ${problem}. Open Settings → Personal Vault Sync.`);
@@ -140,9 +144,11 @@ export default class VaultSyncPlugin extends Plugin {
 				onProgress: (done, total) => progress?.setMessage(`Syncing vault… ${done}/${total}`),
 			});
 			await this.saveState(state);
+			this.pausedUntil = result.waitSeconds === undefined ? 0 : Date.now() + result.waitSeconds * 1000;
 			this.report(result, opts.manual);
 			this.lastAutoFailed = false;
 		} catch (e) {
+			if (e instanceof RateLimited) this.pausedUntil = Date.now() + (e.retryAfterSeconds ?? 60) * 1000;
 			const message = errorMessage(e);
 			console.error("Personal Vault Sync:", e);
 			this.setStatus(`Sync failed: ${message}`);

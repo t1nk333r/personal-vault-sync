@@ -1,6 +1,6 @@
 import type { S3Config } from "../config";
 import { trimSlashes } from "../config";
-import { expectStatus, HttpClient, HttpRequest, HttpResponse, responseText } from "../http";
+import { changedDuringSync, expectStatus, HttpClient, HttpRequest, HttpResponse, responseText, sameEtag } from "../http";
 import { encodePath, encodeSegment, hmacSha256, normalizeKey, sha256Hex, toHex } from "../util";
 import type { Backend, RemoteEntry, XmlParser } from "./types";
 import { childElements, childText, documentRoot } from "./xml";
@@ -11,6 +11,8 @@ export class S3Backend implements Backend {
 	private readonly prefix: string;
 	/** Server clock minus local clock, learned from RequestTimeTooSkewed errors (phones drift). */
 	private clockOffsetMs = 0;
+	/** Cleared when the server mishandles If-Match / If-None-Match; writes then rely on expectRev alone. */
+	private conditions = true;
 
 	constructor(
 		private readonly cfg: S3Config,
@@ -53,11 +55,25 @@ export class S3Backend implements Backend {
 		return expectStatus(await this.request("GET", this.objectKey(entry.raw ?? key)), [200], `Downloading ${key}`).body;
 	}
 
-	/** `contentType` matters only for buckets that are also served as a website (scripts/publish-site.ts). */
-	async put(key: string, data: ArrayBuffer, prev?: RemoteEntry, contentType = "application/octet-stream"): Promise<string> {
+	/**
+	 * Writes only if the object is still at `prev` (or still absent without one); otherwise another device
+	 * wrote it since the listing and this throws changedDuringSync. `site` options serve buckets that are
+	 * also a website (scripts/publish-site.ts), which replaces whatever is there.
+	 */
+	async put(
+		key: string,
+		data: ArrayBuffer,
+		prev?: RemoteEntry,
+		site?: { contentType: string; overwrite: true },
+	): Promise<string> {
 		const objectKey = this.objectKey(prev?.raw ?? key);
+		const headers = { "Content-Type": site?.contentType ?? "application/octet-stream" };
+		// Gone since the listing: another device deleted it, so the next sync decides between edit and delete.
+		if (prev && !site && (await this.expectRev(key, objectKey, prev.rev)) === null) throw changedDuringSync(key);
 		const res = expectStatus(
-			await this.request("PUT", objectKey, {}, data, { "Content-Type": contentType }),
+			site
+				? await this.request("PUT", objectKey, {}, data, headers)
+				: await this.conditional("PUT", key, objectKey, prev?.rev ?? null, data, headers),
 			[200, 201],
 			`Uploading ${key}`,
 		);
@@ -67,8 +83,9 @@ export class S3Backend implements Backend {
 	}
 
 	async delete(key: string, prev: RemoteEntry): Promise<void> {
-		const res = await this.request("DELETE", this.objectKey(prev.raw ?? key));
-		expectStatus(res, [200, 204, 404], `Deleting ${key}`);
+		const objectKey = this.objectKey(prev.raw ?? key);
+		if ((await this.expectRev(key, objectKey, prev.rev)) === null) return;
+		expectStatus(await this.conditional("DELETE", key, objectKey, prev.rev), [200, 204, 404], `Deleting ${key}`);
 	}
 
 	async test(): Promise<string> {
@@ -82,6 +99,57 @@ export class S3Backend implements Backend {
 
 	private objectKey(key: string): string {
 		return this.prefix ? `${this.prefix}/${key}` : key;
+	}
+
+	/** The object's current ETag, or null if it does not exist. */
+	private async currentRev(objectKey: string): Promise<string | null> {
+		const res = await this.request("HEAD", objectKey);
+		if (res.status === 404) return null;
+		return expectStatus(res, [200], `Checking ${objectKey}`).headers["etag"] ?? "";
+	}
+
+	/**
+	 * Check, right before overwriting or deleting, that the object is still the version the listing showed.
+	 * Some servers (Garage) accept If-Match but ignore it, so this check is their only protection; on the
+	 * others it saves a doomed upload. Resolves to null when the object is already gone.
+	 */
+	private async expectRev(key: string, objectKey: string, rev: string): Promise<string | null> {
+		const current = await this.currentRev(objectKey);
+		if (current !== null && rev && !sameEtag(current, rev)) throw changedDuringSync(key);
+		return current;
+	}
+
+	/**
+	 * Send a PUT or DELETE that applies only if the object is still at `expected` (still absent if null),
+	 * so servers that enforce preconditions (AWS, MinIO, R2, Ceph) close the race atomically.
+	 */
+	private async conditional(
+		method: string,
+		key: string,
+		objectKey: string,
+		expected: string | null,
+		body?: ArrayBuffer,
+		headers: Record<string, string> = {},
+	): Promise<HttpResponse> {
+		const condition: Record<string, string> = !this.conditions
+			? {}
+			: expected === null
+				? { "If-None-Match": "*" }
+				: expected
+					? { "If-Match": expected }
+					: {};
+		const res = await this.request(method, objectKey, {}, body, { ...headers, ...condition });
+		if (res.status === 409 && /ConditionalRequestConflict/.test(responseText(res))) throw changedDuringSync(key, 409);
+		if (res.status !== 412 && res.status !== 501) return res;
+		if (res.status === 412) {
+			const current = await this.currentRev(objectKey);
+			const stillMet = expected === null ? current === null : current !== null && sameEtag(current, expected);
+			if (!stillMet) throw changedDuringSync(key);
+		}
+		// The server rejects a condition the object meets, or does not implement it: stop sending them.
+		if (!Object.keys(condition).length) return res;
+		this.conditions = false;
+		return this.request(method, objectKey, {}, body, headers);
 	}
 
 	private async request(

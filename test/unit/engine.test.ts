@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { EPOCH_KEY, SyncAbort } from "../../src/engine";
+import { RateLimited } from "../../src/http";
 import { BatchingRemote, CaseInsensitiveRemote, contents, Device, MemoryRemote, type MemoryVault } from "../helpers/fakes";
 
 /** Two devices sharing one remote. */
@@ -346,7 +347,7 @@ describe("syncOnce", () => {
 		const remote = new BatchingRemote().set("from-remote.md", "R");
 		const a = new Device(remote);
 		a.vault.set("a.md", "A").set("b.md", "B");
-		remote.failFlush = true;
+		remote.failFlushFrom = 1;
 
 		const failed = await a.sync();
 		assert.deepEqual(failed.errors, [{ path: "(remote commit)", message: "commit rejected" }]);
@@ -356,11 +357,67 @@ describe("syncOnce", () => {
 		assert.deepEqual([...remote.files.keys()], ["from-remote.md"]);
 		assert.equal(epochOf(a), undefined, "the epoch marker was not committed either");
 
-		remote.failFlush = false;
+		remote.failFlushFrom = 0;
 		const retried = await a.sync();
 		assert.deepEqual(retried.uploaded, ["a.md", "b.md"]);
 		assert.deepEqual(contents(remote), contents(a.vault));
 		assert.equal(epochOf(a)?.rev, remote.files.get(EPOCH_KEY)?.rev);
+	});
+
+	it("commits a large upload to a batching backend in parts, keeping the parts before a failed commit", async () => {
+		const remote = new BatchingRemote(2);
+		const a = new Device(remote, { concurrency: 1 });
+		a.vault.set("1.md", "1").set("2.md", "2").set("3.md", "3").set("4.md", "4").set("5.md", "5");
+		remote.failFlushFrom = 2;
+
+		const failed = await a.sync();
+		assert.deepEqual(failed.errors, [{ path: "(remote commit)", message: "commit rejected" }]);
+		assert.deepEqual(failed.uploaded, ["1.md", "2.md"]);
+		assert.deepEqual(contents(remote), { "1.md": "1", "2.md": "2" });
+		assert.deepEqual(Object.keys(a.state!.files), ["1.md", "2.md"]);
+		assert.equal(epochOf(a)?.rev, remote.files.get(EPOCH_KEY)?.rev, "the first commit carried the epoch marker");
+		assert.ok(!remote.calls.includes("put 5.md"), "nothing is staged after a failed commit");
+
+		remote.failFlushFrom = 0;
+		const retried = await a.sync();
+		assert.deepEqual([retried.uploaded, retried.errors], [["3.md", "4.md", "5.md"], []]);
+		assert.deepEqual(contents(remote), contents(a.vault));
+	});
+
+	it("stops at a rate limit, reports it once and says how long to wait", async () => {
+		const { remote, a } = pair();
+		a.vault.set("1.md", "1").set("2.md", "2").set("3.md", "3").set("4.md", "4");
+		let limited = false;
+		remote.beforeWrite = (key) => {
+			limited ||= key === "3.md";
+			if (limited) throw new RateLimited(429, 120);
+		};
+
+		const result = await a.sync({ concurrency: 1 });
+		assert.deepEqual(result.uploaded, ["1.md", "2.md"]);
+		assert.deepEqual(result.errors, [{ path: "3.md", message: "The server is limiting requests (HTTP 429); sync stopped and resumes in about 2 min" }]);
+		assert.equal(result.waitSeconds, 120);
+		assert.ok(!remote.calls.includes("put 4.md"), "no request after the limit");
+
+		remote.beforeWrite = undefined;
+		const later = await a.sync();
+		assert.deepEqual([later.uploaded, later.errors, later.waitSeconds], [["3.md", "4.md"], [], undefined]);
+	});
+
+	it("does not commit a batching backend's staged changes after a rate limit", async () => {
+		const remote = new BatchingRemote(2);
+		const a = new Device(remote, { concurrency: 1 });
+		a.vault.set("1.md", "1").set("2.md", "2").set("3.md", "3").set("4.md", "4");
+		remote.beforeWrite = (key) => {
+			if (key === "4.md") throw new RateLimited(403, undefined);
+		};
+
+		const result = await a.sync();
+		assert.deepEqual(result.uploaded, ["1.md", "2.md"]);
+		assert.equal(result.waitSeconds, 60);
+		assert.deepEqual(remote.calls.filter((c) => c === "flush"), ["flush"]);
+		assert.deepEqual(contents(remote), { "1.md": "1", "2.md": "2" });
+		assert.deepEqual(Object.keys(a.state!.files), ["1.md", "2.md"]);
 	});
 
 	it("skips files over the size limit on either side", async () => {
@@ -406,6 +463,36 @@ describe("syncOnce", () => {
 		assert.deepEqual(result.downloaded, []);
 		assert.deepEqual(result.skipped, [{ path: "a.md", reason: "changed on this device during sync" }]);
 		assert.equal(b.vault.text("a.md"), "typed meanwhile");
+	});
+
+	it("keeps an edit another device made during the sync, and reconciles it next time", async () => {
+		const { remote, a } = pair();
+		a.vault.set("x.md", "base").set("y.md", "base");
+		await a.sync();
+		const before = structuredClone(a.state!.files);
+
+		a.vault.set("x.md", "edited on A");
+		a.vault.files.delete("y.md");
+		// Another device writes each file between this sync's listing and its write.
+		remote.beforeWrite = (key) => {
+			if (key !== EPOCH_KEY) remote.set(key, `${key} edited elsewhere`);
+		};
+		const raced = await a.sync();
+		remote.beforeWrite = undefined;
+		assert.deepEqual(raced.uploaded, []);
+		assert.deepEqual(raced.deletedRemote, []);
+		assert.deepEqual(raced.errors.map((e) => e.path).sort(), ["x.md", "y.md"]);
+		for (const e of raced.errors) assert.match(e.message, /changed on the server during sync/);
+		assert.deepEqual(a.state!.files, before);
+		assert.equal(remote.text("x.md"), "x.md edited elsewhere");
+
+		const next = await a.sync();
+		assert.deepEqual(next.conflicts, ["x.md"]);
+		assert.deepEqual(next.downloaded, ["y.md"]);
+		assert.equal(a.vault.text("x.md"), "edited on A");
+		assert.equal(a.vault.text("x (conflict 2026-12-01 153012).md"), "x.md edited elsewhere");
+		assert.equal(a.vault.text("y.md"), "y.md edited elsewhere");
+		assert.deepEqual(contents(a.vault), contents(remote));
 	});
 
 	it("keeps a note renamed only in letter case on a case-insensitive remote", async () => {

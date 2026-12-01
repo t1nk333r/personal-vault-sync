@@ -1,5 +1,5 @@
 import type { WebDavConfig } from "../config";
-import { basicAuth, expectStatus, HttpClient, HttpResponse, responseText } from "../http";
+import { basicAuth, changedDuringSync, expectStatus, HttpClient, HttpResponse, responseText, sameEtag } from "../http";
 import { ancestorDirs, encodePath, normalizeKey, runPool } from "../util";
 import type { Backend, RemoteEntry, XmlParser } from "./types";
 import { childElements, childText, descendants, documentRoot } from "./xml";
@@ -25,6 +25,8 @@ export class WebDavBackend implements Backend {
 	private readonly basePath: string;
 	private readonly auth: Record<string, string>;
 	private readonly createdDirs = new Map<string, Promise<void>>();
+	/** Cleared when the server mishandles If-Match / If-None-Match; writes then rely on expectRev alone. */
+	private conditions = true;
 
 	constructor(
 		cfg: WebDavConfig,
@@ -70,26 +72,30 @@ export class WebDavBackend implements Backend {
 		return expectStatus(res, [200], `Downloading ${key}`).body;
 	}
 
+	/** Writes only if the file is still at `prev` (or still absent without one), else throws changedDuringSync. */
 	async put(key: string, data: ArrayBuffer, prev?: RemoteEntry): Promise<string> {
 		const path = prev?.raw ?? key;
+		// Gone since the listing: another device deleted it, so the next sync decides between edit and delete.
+		if (prev && (await this.expectRev(key, path, prev.rev)) === null) throw changedDuringSync(key);
 		for (const dir of ancestorDirs(path)) await this.ensureDir(dir);
-		const res = await this.http({
-			url: this.fileUrl(path),
-			method: "PUT",
-			headers: { ...this.auth, "Content-Type": "application/octet-stream" },
-			body: data,
-		});
+		const res = await this.conditional("PUT", key, path, prev?.rev ?? null, data);
 		expectStatus(res, [200, 201, 204], `Uploading ${key}`);
 		// Read the rev back the same way list() does, so the next sync sees an identical value.
-		const items = await this.propfind(path, "0");
-		const item = items?.find((i) => !i.isDir);
+		const item = await this.stat(path);
 		if (!item) throw new Error(`Uploaded ${key} but the server does not list it`);
-		return item.rev;
+		// A write by another device landing between the PUT and this read would hand over its rev, and
+		// storing that would hide that this content was replaced. An unknown rev makes the next sync look.
+		const putTag = res.headers["etag"];
+		const replaced =
+			(putTag && /^(W\/)?"/.test(item.rev) && !sameEtag(putTag, item.rev)) ||
+			(item.size !== undefined && item.size !== data.byteLength);
+		return replaced ? "" : item.rev;
 	}
 
 	async delete(key: string, prev: RemoteEntry): Promise<void> {
-		const res = await this.http({ url: this.fileUrl(prev.raw ?? key), method: "DELETE", headers: this.auth });
-		expectStatus(res, [200, 204, 404], `Deleting ${key}`);
+		const path = prev.raw ?? key;
+		if ((await this.expectRev(key, path, prev.rev)) === null) return;
+		expectStatus(await this.conditional("DELETE", key, path, prev.rev), [200, 204, 404], `Deleting ${key}`);
 	}
 
 	async test(): Promise<string> {
@@ -136,6 +142,51 @@ export class WebDavBackend implements Backend {
 		const res = await this.http({ url: this.dirUrl(dir), method: "MKCOL", headers: this.auth });
 		// 405 = already exists.
 		expectStatus(res, [200, 201, 204, 405], `Creating folder ${dir || "/"}`);
+	}
+
+	/** One file as list() would report it, or null if it does not exist. */
+	private async stat(path: string): Promise<DavItem | null> {
+		return (await this.propfind(path, "0"))?.find((i) => !i.isDir) ?? null;
+	}
+
+	/**
+	 * Check, right before overwriting or deleting, that the file is still the version the listing showed.
+	 * This is the only protection where the rev is not an ETag (modified|length) or the server ignores
+	 * If-Match. Resolves to null when the file is already gone.
+	 */
+	private async expectRev(key: string, path: string, rev: string): Promise<DavItem | null> {
+		const current = await this.stat(path);
+		if (current && current.rev !== rev) throw changedDuringSync(key);
+		return current;
+	}
+
+	/**
+	 * Send a PUT or DELETE that applies only if the file is still at `expected` (still absent if null).
+	 * If-Match carries strong ETags only: the modified|length fallback is not one, and weak ones never match.
+	 */
+	private async conditional(method: string, key: string, path: string, expected: string | null, body?: ArrayBuffer): Promise<HttpResponse> {
+		const condition: Record<string, string> = !this.conditions
+			? {}
+			: expected === null
+				? { "If-None-Match": "*" }
+				: expected.startsWith('"')
+					? { "If-Match": expected }
+					: {};
+		const send = (extra: Record<string, string>) =>
+			this.http({
+				url: this.fileUrl(path),
+				method,
+				headers: { ...this.auth, ...(body ? { "Content-Type": "application/octet-stream" } : {}), ...extra },
+				...(body ? { body } : {}),
+			});
+		const res = await send(condition);
+		if (res.status !== 412 || !Object.keys(condition).length) return res;
+		const current = await this.stat(path);
+		const stillMet = expected === null ? current === null : current?.rev === expected;
+		if (!stillMet) throw changedDuringSync(key);
+		// The server rejects a condition the file meets: stop sending them.
+		this.conditions = false;
+		return send({});
 	}
 
 	/** Items in a folder (depth 1, excluding the folder itself) or one resource (depth 0); null if missing. */
