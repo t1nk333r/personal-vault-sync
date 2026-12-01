@@ -24,8 +24,10 @@ It is meant for personal use, and there are two ways to use it:
 - **Safety stops.** A sync stops and changes nothing in three cases: the remote is suddenly empty,
   this vault is suddenly empty, or the sync would delete more files than the safety limit (25 by
   default). Typical causes are a wrong bucket, a wiped server or a half-copied vault. The notice says
-  what to do. If it really was intended, run **Force sync**. To start over against a new or emptied
-  remote, run **Reset sync history**.
+  what to do. If it really was intended, run **Force sync**. To upload this vault into a new or
+  emptied remote, run **Reset sync history** on one device. The others notice that the remote was
+  replaced and merge with it, keeping both versions of notes that differ, instead of applying their old
+  history to it. The marker that tells them is `.personal-vault-sync/epoch.json` on the remote.
 - **A new device merges, it never deletes.** With no sync history, files that exist on only one side
   are copied to the other. Files that are identical on both sides are left alone. Files that differ
   become conflict copies.

@@ -28,6 +28,11 @@ export function toHex(b: Bytes): string {
 	return s;
 }
 
+/** `bytes` random bytes as hex, for identifiers that must not collide across devices. */
+export function randomHex(bytes: number): string {
+	return toHex(crypto.getRandomValues(new Uint8Array(bytes)));
+}
+
 export async function sha256Hex(data: Bytes | string): Promise<string> {
 	return toHex(await crypto.subtle.digest("SHA-256", toArrayBuffer(data)));
 }

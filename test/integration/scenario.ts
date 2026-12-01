@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import { createBackend, type Backend } from "../../src/backends";
+import { EPOCH_KEY } from "../../src/engine";
 import { mergeSettings, type Settings } from "../../src/config";
 import { Device } from "../helpers/fakes";
 import { nodeHttp, nodeParseXml } from "../helpers/node-http";
@@ -40,7 +41,7 @@ function vaultDigest(device: Device): Record<string, string> {
 
 /** What a third device would download right now. */
 async function remoteDigest(backend: Backend): Promise<Record<string, string>> {
-	const entries = [...(await backend.list())].sort(([a], [b]) => (a < b ? -1 : 1));
+	const entries = [...(await backend.list())].filter(([key]) => key !== EPOCH_KEY).sort(([a], [b]) => (a < b ? -1 : 1));
 	const out: Record<string, string> = {};
 	for (const [key, entry] of entries) out[key] = sha(await backend.get(key, entry));
 	return out;

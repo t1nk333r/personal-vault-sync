@@ -1,14 +1,23 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { SyncAbort } from "../../src/engine";
-import { BatchingRemote, contents, Device, MemoryRemote } from "../helpers/fakes";
+import { EPOCH_KEY, SyncAbort } from "../../src/engine";
+import { BatchingRemote, CaseInsensitiveRemote, contents, Device, MemoryRemote, type MemoryVault } from "../helpers/fakes";
 
 /** Two devices sharing one remote. */
 function pair(remote = new MemoryRemote()) {
 	return { remote, a: new Device(remote), b: new Device(remote) };
 }
 
+/** What Obsidian's rename does: same bytes and mtime under a new path. */
+function rename(vault: MemoryVault, from: string, to: string): void {
+	vault.files.set(to, vault.files.get(from)!);
+	vault.files.delete(from);
+}
+
 const nothing = { uploaded: [], downloaded: [], deletedLocal: [], deletedRemote: [], conflicts: [], skipped: [], errors: [] };
+
+/** The epoch a device recorded; read through a call so assertions don't narrow it for later syncs. */
+const epochOf = (d: Device) => d.state?.epoch;
 
 describe("syncOnce", () => {
 	it("uploads everything on the first sync, then has nothing to do", async () => {
@@ -22,7 +31,7 @@ describe("syncOnce", () => {
 
 		remote.calls.length = 0;
 		const second = await a.sync();
-		assert.deepEqual({ ...second, stateReset: undefined }, { ...nothing, stateReset: undefined });
+		assert.deepEqual({ ...second, stateReset: undefined }, { ...nothing, stateReset: undefined, remoteReplaced: false });
 		assert.equal(second.stateReset, false);
 		assert.deepEqual(remote.calls, ["list"]);
 	});
@@ -108,7 +117,7 @@ describe("syncOnce", () => {
 		assert.deepEqual(result.uploaded, []);
 		assert.deepEqual(result.downloaded, []);
 		assert.equal(b.state!.files["a.md"].rev, remote.files.get("a.md")!.rev);
-		assert.ok(!remote.calls.some((c) => c.startsWith("put")));
+		assert.deepEqual(remote.calls.filter((c) => c.startsWith("put")), [`put ${EPOCH_KEY}`]);
 	});
 
 	it("treats a new modification time with the same content as unchanged", async () => {
@@ -158,7 +167,7 @@ describe("syncOnce", () => {
 		a.vault.files.clear();
 
 		await assert.rejects(a.sync(), /This vault looks empty/);
-		assert.equal(remote.files.size, 2);
+		assert.deepEqual(Object.keys(contents(remote)), ["a.md", "b.md"]);
 
 		a.state = null;
 		assert.deepEqual((await a.sync()).downloaded, ["a.md", "b.md"]);
@@ -172,11 +181,11 @@ describe("syncOnce", () => {
 		for (let i = 0; i < 5; i++) a.vault.files.delete(`n${i}.md`);
 
 		await assert.rejects(a.sync(), /would delete 5 files \(0 on this device, 5 on the remote\)/);
-		assert.equal(remote.files.size, 6);
+		assert.equal(Object.keys(contents(remote)).length, 6);
 
 		const forced = await a.sync({ force: true });
 		assert.equal(forced.deletedRemote.length, 5);
-		assert.deepEqual([...remote.files.keys()], ["n5.md"]);
+		assert.deepEqual(Object.keys(contents(remote)), ["n5.md"]);
 	});
 
 	it("does not count a renamed folder against the deletion limit", async () => {
@@ -217,6 +226,101 @@ describe("syncOnce", () => {
 		assert.equal(a.state!.remote, "memory|other");
 	});
 
+	it("merges instead of taking stale files as edits when a behind device re-uploads into a wiped remote", async () => {
+		const { remote, a, b } = pair();
+		a.vault.set("a.md", "v1").set("b.md", "B");
+		await a.sync();
+		await b.sync();
+
+		// A moves ahead while B falls behind; then the remote is wiped, and B follows the advice to reset.
+		a.vault.set("a.md", "v2, edited on A").set("new.md", "N");
+		await a.sync();
+		remote.files.clear();
+		await assert.rejects(b.sync(), /use "Reset sync history" to upload this vault again/);
+		b.state = null;
+		assert.deepEqual((await b.sync()).uploaded, ["a.md", "b.md"]);
+
+		// A's history describes the old copy of the remote: applied to this one, it would read the
+		// re-uploaded v1 as an edit to download and new.md as deleted elsewhere.
+		const onA = await a.sync();
+		assert.equal(onA.remoteReplaced, true);
+		assert.equal(onA.stateReset, true);
+		assert.deepEqual(onA.deletedLocal, []);
+		assert.deepEqual(onA.conflicts, ["a.md"]);
+		assert.deepEqual(onA.uploaded, ["new.md"]);
+		assert.equal(a.vault.text("a.md"), "v2, edited on A");
+		assert.equal(a.vault.text("a (conflict 2026-12-01 153012).md"), "v1");
+
+		const onB = await b.sync();
+		assert.equal(onB.stateReset, false);
+		assert.deepEqual(contents(b.vault), contents(a.vault));
+		assert.deepEqual(contents(remote), contents(a.vault));
+		assert.equal((await a.sync()).stateReset, false);
+	});
+
+	it("carries on with history from 0.1.0, unless the remote was re-seeded since", async () => {
+		const { remote, a, b } = pair();
+		a.vault.set("a.md", "A");
+		await a.sync();
+		await b.sync();
+		// What 0.1.0 leaves behind: no marker on the remote, no epoch in the history.
+		remote.files.delete(EPOCH_KEY);
+		delete a.state!.epoch;
+		delete b.state!.epoch;
+
+		a.vault.set("a.md", "A, edited");
+		const onA = await a.sync();
+		assert.deepEqual([onA.stateReset, onA.uploaded], [false, ["a.md"]]);
+		assert.ok(epochOf(a), "the remote gets a marker");
+		const onB = await b.sync();
+		assert.deepEqual([onB.stateReset, onB.downloaded], [false, ["a.md"]]);
+		assert.equal(epochOf(b)?.id, epochOf(a)?.id);
+
+		// Wiped and re-uploaded by a device that reset: history from 0.1.0 is then set aside too.
+		delete a.state!.epoch;
+		a.vault.set("only-on-a.md", "kept");
+		remote.files.clear();
+		b.state = null;
+		await b.sync();
+		const merged = await a.sync();
+		assert.deepEqual([merged.remoteReplaced, merged.deletedLocal, merged.uploaded], [true, [], ["only-on-a.md"]]);
+	});
+
+	it("keeps the epoch marker out of the vault and reads it only when it changed", async () => {
+		const { remote, a, b } = pair();
+		a.vault.set("a.md", "A");
+		assert.deepEqual((await a.sync()).uploaded, ["a.md"]);
+		assert.ok(remote.files.has(EPOCH_KEY));
+		assert.deepEqual((await b.sync()).downloaded, ["a.md"]);
+		assert.deepEqual([...b.vault.files.keys()], ["a.md"]);
+
+		remote.calls.length = 0;
+		await b.sync();
+		assert.deepEqual(remote.calls, ["list"]);
+
+		// An unreadable marker counts as missing: merge, then mark the remote again.
+		remote.set(EPOCH_KEY, "{ not json");
+		const merged = await b.sync();
+		assert.deepEqual([merged.remoteReplaced, merged.deletedLocal, merged.errors], [true, [], []]);
+		assert.equal(epochOf(b)?.rev, remote.files.get(EPOCH_KEY)!.rev);
+	});
+
+	it("still syncs when the epoch marker cannot be written, and says so", async () => {
+		const remote = new MemoryRemote();
+		const a = new Device(remote);
+		a.vault.set("a.md", "A");
+		remote.failPut.add(EPOCH_KEY);
+		const first = await a.sync();
+		assert.deepEqual(first.uploaded, ["a.md"]);
+		assert.deepEqual(first.errors.map((e) => e.path), [EPOCH_KEY]);
+		assert.equal(epochOf(a), undefined);
+
+		remote.failPut.clear();
+		const next = await a.sync();
+		assert.deepEqual([next.stateReset, next.errors], [false, []]);
+		assert.ok(epochOf(a));
+	});
+
 	it("leaves excluded files alone, and merges them again when they are included", async () => {
 		const { remote, a } = pair();
 		a.vault.set("a.md", "A").set("Private/secret.md", "S");
@@ -250,11 +354,13 @@ describe("syncOnce", () => {
 		assert.deepEqual(failed.downloaded, ["from-remote.md"]);
 		assert.deepEqual(Object.keys(a.state!.files), ["from-remote.md"]);
 		assert.deepEqual([...remote.files.keys()], ["from-remote.md"]);
+		assert.equal(epochOf(a), undefined, "the epoch marker was not committed either");
 
 		remote.failFlush = false;
 		const retried = await a.sync();
 		assert.deepEqual(retried.uploaded, ["a.md", "b.md"]);
 		assert.deepEqual(contents(remote), contents(a.vault));
+		assert.equal(epochOf(a)?.rev, remote.files.get(EPOCH_KEY)?.rev);
 	});
 
 	it("skips files over the size limit on either side", async () => {
@@ -300,6 +406,51 @@ describe("syncOnce", () => {
 		assert.deepEqual(result.downloaded, []);
 		assert.deepEqual(result.skipped, [{ path: "a.md", reason: "changed on this device during sync" }]);
 		assert.equal(b.vault.text("a.md"), "typed meanwhile");
+	});
+
+	it("keeps a note renamed only in letter case on a case-insensitive remote", async () => {
+		const { remote, a, b } = pair(new CaseInsensitiveRemote());
+		a.vault.set("todo.md", "- [ ] buy milk").set("projects/x.md", "X").set("projects/y.md", "Y");
+		for (let i = 0; i < 5; i++) a.vault.set(`n${i}.md`, "old");
+		await a.sync();
+		await b.sync();
+
+		// Other pending changes keep the requests overlapping, as they would on a real server.
+		for (let i = 0; i < 5; i++) a.vault.set(`n${i}.md`, "new");
+		rename(a.vault, "todo.md", "Todo.md");
+		rename(a.vault, "projects/x.md", "Projects/x.md");
+		rename(a.vault, "projects/y.md", "Projects/y.md");
+		const onA = await a.sync();
+		assert.deepEqual(onA.errors, []);
+		assert.deepEqual(onA.deletedRemote, ["projects/x.md", "projects/y.md", "todo.md"]);
+		assert.deepEqual(contents(remote), contents(a.vault));
+
+		const again = await a.sync();
+		assert.deepEqual([again.deletedLocal, again.errors], [[], []]);
+		assert.equal(a.vault.text("Todo.md"), "- [ ] buy milk");
+
+		const onB = await b.sync();
+		assert.deepEqual(onB.errors, []);
+		assert.deepEqual(contents(b.vault), contents(a.vault));
+	});
+
+	it("holds back a write whose old spelling could not be deleted", async () => {
+		const { remote, a } = pair(new CaseInsensitiveRemote());
+		a.vault.set("todo.md", "- [ ] buy milk");
+		await a.sync();
+		rename(a.vault, "todo.md", "Todo.md");
+		a.vault.set("Todo.md", "- [x] buy milk");
+		remote.failDelete.add("todo.md");
+
+		const held = await a.sync();
+		assert.deepEqual(held.errors, [{ path: "todo.md", message: "cannot delete todo.md" }]);
+		assert.deepEqual(held.skipped, [{ path: "Todo.md", reason: 'waits until "todo.md" is deleted (the names differ only in letter case)' }]);
+		assert.deepEqual(contents(remote), { "todo.md": "- [ ] buy milk" });
+
+		remote.failDelete.clear();
+		const retried = await a.sync();
+		assert.deepEqual([retried.deletedRemote, retried.uploaded, retried.errors], [["todo.md"], ["Todo.md"], []]);
+		assert.deepEqual(contents(remote), { "Todo.md": "- [x] buy milk" });
 	});
 
 	it("reports progress for every action", async () => {

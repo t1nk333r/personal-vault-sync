@@ -223,7 +223,8 @@ export default class VaultSyncPlugin extends Plugin {
 		this.setStatus(`Synced ${time}: ${summary}${result.errors.length ? `, ${result.errors.length} failed` : ""}`);
 
 		const lines = [`Vault sync: ${summary}.`];
-		if (result.stateReset && (result.uploaded.length || result.downloaded.length)) lines.push("First sync with this storage: merged both sides.");
+		if (result.remoteReplaced) lines.push("The remote was replaced since the last sync: merged both sides, keeping both versions of notes that differ.");
+		else if (result.stateReset && (result.uploaded.length || result.downloaded.length)) lines.push("First sync with this storage: merged both sides.");
 		if (result.conflicts.length) lines.push(`${result.conflicts.length} conflict(s); the other version was saved next to: ${list(result.conflicts)}`);
 		if (result.skipped.length) lines.push(`Skipped ${result.skipped.length}: ${list(result.skipped.map((s) => `${s.path} (${s.reason})`))}`);
 		if (result.errors.length) {

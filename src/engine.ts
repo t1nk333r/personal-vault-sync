@@ -2,7 +2,7 @@
 // end of the last successful sync. Pure logic over two small interfaces, so it is tested without Obsidian.
 
 import type { Backend, RemoteEntry } from "./backends/types";
-import { conflictPath, errorMessage, runPool, sha256Hex } from "./util";
+import { conflictPath, errorMessage, fromUtf8, randomHex, runPool, sha256Hex, toArrayBuffer } from "./util";
 
 export interface LocalEntry {
 	mtime: number;
@@ -31,6 +31,21 @@ export interface SyncState {
 	/** remoteIdentity() of the remote these records belong to. */
 	remote: string;
 	files: Record<string, FileRecord>;
+	/** The remote's epoch marker when these records were taken; absent in state saved by 0.1.0. */
+	epoch?: { id: string; rev: string };
+}
+
+/**
+ * A small hidden object naming the current copy of the remote. A wiped and re-uploaded remote gets a new
+ * one, so devices whose history belongs to the old copy merge instead of taking the re-uploaded (possibly
+ * older) files as edits and deleting what is missing. Hidden paths are never synced, so no device lists it.
+ */
+export const EPOCH_KEY = ".personal-vault-sync/epoch.json";
+
+interface EpochMarker {
+	id: string;
+	/** "seed" when it was written into an empty or replaced remote, "existing" when added to one in use. */
+	created: "seed" | "existing";
 }
 
 export interface SyncResult {
@@ -43,6 +58,8 @@ export interface SyncResult {
 	errors: { path: string; message: string }[];
 	/** True when there was no usable history, so both sides were merged without deleting anything. */
 	stateReset: boolean;
+	/** The history was dropped because the remote was wiped and re-uploaded since the last sync. */
+	remoteReplaced: boolean;
 }
 
 /** Sync refused to run because it looked destructive; nothing was changed. */
@@ -102,31 +119,25 @@ const ACTIONS: Record<Exclude<LocalStatus, "maybe">, Partial<Record<RemoteStatus
 export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; state: SyncState }> {
 	const { backend, local, include } = req;
 	const now = req.now ?? (() => new Date());
-	const stateReset = !req.state || req.state.remote !== req.remoteId;
-	const result: SyncResult = {
-		uploaded: [],
-		downloaded: [],
-		deletedLocal: [],
-		deletedRemote: [],
-		conflicts: [],
-		skipped: [],
-		errors: [],
-		stateReset,
-	};
+	const history = req.state?.remote === req.remoteId ? req.state : null;
 
 	// Records for files that are now excluded are dropped, so un-excluding later merges instead of deleting.
 	const snapshot = new Map<string, FileRecord>();
-	if (!stateReset) {
-		for (const [key, rec] of Object.entries(req.state!.files)) if (include(key)) snapshot.set(key, rec);
+	if (history) {
+		for (const [key, rec] of Object.entries(history.files)) if (include(key)) snapshot.set(key, rec);
 	}
 	const localFiles = filterMap(await local.list(), include);
-	const remoteFiles = filterMap(await backend.list(), include);
+	const listing = await backend.list();
+	const markerEntry = listing.get(EPOCH_KEY);
+	listing.delete(EPOCH_KEY);
+	const remoteFiles = filterMap(listing, include);
 
 	if (!req.force && snapshot.size > 0) {
 		if (remoteFiles.size === 0) {
 			throw new SyncAbort(
 				`The remote is empty, but ${snapshot.size} files were synced with it before. Nothing was deleted. ` +
-					`If the remote was wiped or replaced, use "Reset sync history" to upload this vault again.`,
+					`If the remote was wiped or replaced, use "Reset sync history" to upload this vault again; ` +
+					`your other devices then merge with it, keeping both versions of notes that differ.`,
 			);
 		}
 		if (localFiles.size === 0) {
@@ -136,6 +147,36 @@ export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; 
 			);
 		}
 	}
+
+	// Which copy of the remote is this? History taken against another copy describes files that may since
+	// have been re-uploaded in an older version, or not at all, so it is set aside and both sides merged.
+	let marker: { id: string; rev: string } | null = null;
+	let seeded = false;
+	if (markerEntry) {
+		if (history?.epoch?.rev === markerEntry.rev) marker = history.epoch;
+		else {
+			const parsed = parseMarker(await backend.get(EPOCH_KEY, markerEntry));
+			if (parsed) {
+				marker = { id: parsed.id, rev: markerEntry.rev };
+				seeded = parsed.created === "seed";
+			}
+		}
+	}
+	// History saved by 0.1.0 has no epoch: only a marker written into an emptied remote sets it aside.
+	const remoteReplaced = !!history && (marker ? (history.epoch ? marker.id !== history.epoch.id : seeded) : !!history.epoch);
+	const stateReset = !history || remoteReplaced;
+	if (remoteReplaced) snapshot.clear();
+	const result: SyncResult = {
+		uploaded: [],
+		downloaded: [],
+		deletedLocal: [],
+		deletedRemote: [],
+		conflicts: [],
+		skipped: [],
+		errors: [],
+		stateReset,
+		remoteReplaced,
+	};
 
 	// Classify every file and pick an action.
 	const keys = new Set([...localFiles.keys(), ...remoteFiles.keys(), ...snapshot.keys()]);
@@ -188,6 +229,19 @@ export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; 
 	const updates: Update[] = [];
 	const reserved = new Set<string>();
 	const batching = backend.batching;
+
+	// A remote without a (readable) marker gets one now, before any file changes.
+	let epoch: { id: string; rev: string } | undefined = marker ?? undefined;
+	let epochWritten = false;
+	if (!marker) {
+		const created: EpochMarker = { id: randomHex(16), created: remoteReplaced || (stateReset && remoteFiles.size === 0) ? "seed" : "existing" };
+		try {
+			epoch = { id: created.id, rev: await backend.put(EPOCH_KEY, toArrayBuffer(JSON.stringify(created)), markerEntry) };
+			epochWritten = true;
+		} catch (e) {
+			result.errors.push({ path: EPOCH_KEY, message: `Could not mark this copy of the remote: ${errorMessage(e)}` });
+		}
+	}
 	let done = 0;
 	const total = pending.length;
 
@@ -290,12 +344,33 @@ export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; 
 		}
 	};
 
-	await runPool(pending, req.concurrency ?? 4, async (a) => {
+	const step = async (a: Action): Promise<void> => {
 		try {
 			await run(a);
 		} catch (e) {
 			result.errors.push({ path: a.key, message: errorMessage(e) });
 		}
+		req.onProgress?.(++done, total);
+	};
+
+	// Deletes go first. On a case-insensitive remote or vault, renaming todo.md to Todo.md is a delete of
+	// one name and a write of the other, and the same file answers to both: a write that runs first lands on
+	// the old file, and the delete then removes it. A write whose old spelling could not be deleted waits.
+	const isDelete = (a: Action) => a.type === "deleteRemote" || a.type === "deleteLocal";
+	await runPool(pending.filter(isDelete), req.concurrency ?? 4, step);
+	const deleted = new Set(updates.map((u) => u.key));
+	const heldRemote = new Map<string, string>();
+	const heldLocal = new Map<string, string>();
+	for (const a of pending) {
+		if (!isDelete(a) || deleted.has(a.key)) continue;
+		(a.type === "deleteRemote" ? heldRemote : heldLocal).set(a.key.toLowerCase(), a.key);
+	}
+	const heldBy = (a: Action) =>
+		a.type === "download" ? heldLocal.get(a.key.toLowerCase()) : a.type === "touch" || a.type === "forget" ? undefined : heldRemote.get(a.key.toLowerCase());
+	await runPool(pending.filter((a) => !isDelete(a)), req.concurrency ?? 4, async (a) => {
+		const old = heldBy(a);
+		if (old === undefined) return step(a);
+		result.skipped.push({ path: a.key, reason: `waits until "${old}" is deleted (the names differ only in letter case)` });
 		req.onProgress?.(++done, total);
 	});
 
@@ -311,6 +386,7 @@ export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; 
 		}
 	}
 
+	if (epochWritten && !flushed) epoch = undefined;
 	const files: Record<string, FileRecord> = Object.fromEntries(snapshot);
 	for (const u of updates) {
 		if (u.flush && !flushed) continue;
@@ -320,7 +396,17 @@ export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; 
 	}
 	for (const list of [result.uploaded, result.downloaded, result.deletedLocal, result.deletedRemote, result.conflicts]) list.sort();
 
-	return { result, state: { remote: req.remoteId, files } };
+	return { result, state: { remote: req.remoteId, files, ...(epoch ? { epoch } : {}) } };
+}
+
+function parseMarker(data: ArrayBuffer): EpochMarker | null {
+	try {
+		const m = JSON.parse(fromUtf8(data)) as Partial<EpochMarker>;
+		if (typeof m.id === "string" && m.id && (m.created === "seed" || m.created === "existing")) return { id: m.id, created: m.created };
+	} catch {
+		// Not ours, or cut short: replaced below.
+	}
+	return null;
 }
 
 function classifyLocal(l: LocalEntry | undefined, snap: FileRecord | undefined): LocalStatus {

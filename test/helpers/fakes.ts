@@ -1,7 +1,7 @@
 // In-memory stand-ins for the vault and the remote, so the engine can be tested without Obsidian or a server.
 
 import type { Backend, RemoteEntry } from "../../src/backends/types";
-import { syncOnce, type LocalEntry, type LocalFs, type SyncRequest, type SyncState } from "../../src/engine";
+import { EPOCH_KEY, syncOnce, type LocalEntry, type LocalFs, type SyncRequest, type SyncState } from "../../src/engine";
 import { fromUtf8, utf8 } from "../../src/util";
 
 export class MemoryVault implements LocalFs {
@@ -61,6 +61,7 @@ export class MemoryRemote implements Backend {
 	readonly calls: string[] = [];
 	private counter = 0;
 	failPut = new Set<string>();
+	failDelete = new Set<string>();
 
 	constructor(readonly batching = false) {}
 
@@ -100,6 +101,7 @@ export class MemoryRemote implements Backend {
 
 	async delete(key: string): Promise<void> {
 		this.calls.push(`delete ${key}`);
+		if (this.failDelete.has(key)) throw new Error(`cannot delete ${key}`);
 		this.files.delete(key);
 	}
 
@@ -142,6 +144,33 @@ export class BatchingRemote extends MemoryRemote {
 	}
 }
 
+/**
+ * A case-insensitive, case-preserving remote, like WebDAV on NTFS or a macOS disk: a write to an existing
+ * name in other letter case lands on that file and keeps its spelling. Deletes take a moment, as a real
+ * request does, so requests running in parallel interleave.
+ */
+export class CaseInsensitiveRemote extends MemoryRemote {
+	private find(key: string): string {
+		const folded = key.toLowerCase();
+		return [...this.files.keys()].find((k) => k.toLowerCase() === folded) ?? key;
+	}
+
+	override async get(key: string): Promise<ArrayBuffer> {
+		return super.get(this.find(key));
+	}
+
+	override async put(key: string, data: ArrayBuffer): Promise<string> {
+		return super.put(this.find(key), data);
+	}
+
+	override async delete(key: string): Promise<void> {
+		this.calls.push(`delete ${key}`);
+		if (this.failDelete.has(key)) throw new Error(`cannot delete ${key}`);
+		await new Promise((resolve) => setTimeout(resolve, 5));
+		this.files.delete(this.find(key));
+	}
+}
+
 /** One device: its vault plus the sync history it keeps between runs. */
 export class Device {
 	state: SyncState | null = null;
@@ -170,7 +199,8 @@ export class Device {
 	}
 }
 
-/** Text content of every file, sorted by path, for comparing two sides. */
+/** Text content of every file except the remote's epoch marker, sorted by path, for comparing two sides. */
 export function contents(side: { files: Map<string, { data: Uint8Array }> }): Record<string, string> {
-	return Object.fromEntries([...side.files].sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, f]) => [k, fromUtf8(f.data)]));
+	const files = [...side.files].filter(([k]) => k !== EPOCH_KEY).sort(([a], [b]) => (a < b ? -1 : 1));
+	return Object.fromEntries(files.map(([k, f]) => [k, fromUtf8(f.data)]));
 }
