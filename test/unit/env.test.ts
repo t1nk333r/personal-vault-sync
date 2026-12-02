@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { mergeSettings } from "../../src/config";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { bakedIntoBuild } from "../../scripts/starter-vault";
 import { bakedSecretsIn, parseDotEnv, secretsBanner, settingsFromEnv, settingsToEnv } from "../../src/env";
 import type { SetupConfig } from "../../src/setup-uri";
 
@@ -31,6 +35,39 @@ test("parseDotEnv: comments, export, quotes and escapes", () => {
 		MULTI: "line one\nline two",
 		EMPTY: "",
 	});
+});
+
+test("parseDotEnv: a quote left open ends at its line instead of swallowing the variables after it", () => {
+	const problems: string[] = [];
+	const env = parseDotEnv(['S3_BUCKET="vault', "S3_ACCESS_KEY_ID=GKexample", "S3_SECRET_ACCESS_KEY=fake-secret", "S3_PREFIX='notes"].join("\n"), problems);
+	assert.deepEqual(env, { S3_BUCKET: "vault", S3_ACCESS_KEY_ID: "GKexample", S3_SECRET_ACCESS_KEY: "fake-secret", S3_PREFIX: "notes" });
+	assert.deepEqual(problems, ['S3_BUCKET has an opening " but no closing one', "S3_PREFIX has an opening ' but no closing one"]);
+	assert.deepEqual(settingsFromEnv(env).secrets, ["S3_SECRET_ACCESS_KEY"]);
+});
+
+test("parseDotEnv keeps a backslash that does not start a known escape", () => {
+	const env = parseDotEnv(['WEBDAV_PASSWORD="C:\\\\path\\dir a\\qb"', 'OTHER="\\\\\\" \\n"'].join("\n"));
+	assert.equal(env.WEBDAV_PASSWORD, "C:\\path\\dir a\\qb");
+	assert.equal(env.OTHER, '\\" \n');
+});
+
+test("a build counts as baked when build-info.json says so, even without a secrets banner", () => {
+	const dist = mkdtempSync(join(tmpdir(), "pvs-dist-"));
+	try {
+		mkdirSync(join(dist, "plugin"));
+		writeFileSync(join(dist, "plugin", "main.js"), '"use strict";\n');
+		assert.deepEqual(bakedIntoBuild(dist), { settings: true, secrets: [] }, "no build-info.json");
+		writeFileSync(join(dist, "build-info.json"), JSON.stringify({ bakedSettings: true, secrets: [] }));
+		assert.deepEqual(bakedIntoBuild(dist), { settings: true, secrets: [] });
+		writeFileSync(join(dist, "build-info.json"), JSON.stringify({ bakedSettings: false, secrets: ["S3_SECRET_ACCESS_KEY"] }));
+		assert.deepEqual(bakedIntoBuild(dist), { settings: true, secrets: ["S3_SECRET_ACCESS_KEY"] });
+		writeFileSync(join(dist, "build-info.json"), JSON.stringify({ bakedSettings: false, secrets: [] }));
+		assert.deepEqual(bakedIntoBuild(dist), { settings: false, secrets: [] });
+		writeFileSync(join(dist, "plugin", "main.js"), secretsBanner(["GITHUB_TOKEN"]) + "\n");
+		assert.deepEqual(bakedIntoBuild(dist), { settings: true, secrets: ["GITHUB_TOKEN"] });
+	} finally {
+		rmSync(dist, { recursive: true, force: true });
+	}
 });
 
 test("settingsFromEnv infers the backend and flags secrets", () => {

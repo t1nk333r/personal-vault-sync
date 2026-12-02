@@ -214,7 +214,10 @@ function setup(): void {
 	envFile.addEventListener("change", async () => {
 		const file = envFile.files?.[0];
 		if (!file) return;
-		const { settings: loaded, warnings } = settingsFromEnv(parseDotEnv(await file.text()));
+		const problems: string[] = [];
+		const parsed = settingsFromEnv(parseDotEnv(await file.text(), problems));
+		const loaded = parsed.settings;
+		const warnings = [...problems, ...parsed.warnings];
 		Object.assign(settings, mergeSettings(settings, loaded));
 		renderAll();
 		const messages = $("env-messages");

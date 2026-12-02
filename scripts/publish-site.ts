@@ -8,15 +8,15 @@
 //
 // Reads S3_ENDPOINT, S3_REGION, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY and S3_PATH_STYLE from the env
 // file (./.env by default); the bucket comes from --bucket. Anyone who can reach a website bucket can
-// download from it, so this refuses to upload a plugin built with credentials.
+// download from it, so this refuses to upload a plugin built with any settings from an env file.
 
 import { existsSync, readFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { S3Backend } from "../src/backends/s3";
 import { mergeSettings, S3Config } from "../src/config";
-import { bakedSecretsIn, parseDotEnv, settingsFromEnv } from "../src/env";
+import { parseDotEnv, settingsFromEnv } from "../src/env";
 import { nodeHttp, nodeParseXml } from "../test/helpers/node-http";
-import { vaultName, writeStarterVault } from "./starter-vault";
+import { bakedIntoBuild, vaultName, writeStarterVault } from "./starter-vault";
 
 const root = resolve(__dirname, "..");
 const args = process.argv.slice(2);
@@ -30,7 +30,9 @@ function siteConfig(bucket: string): S3Config {
 	const envPath = resolve(root, flag("--env") ?? ".env");
 	const shown = relative(root, envPath) || envPath;
 	if (!existsSync(envPath)) throw new Error(`${shown} does not exist: it needs S3_ENDPOINT, S3_REGION, S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY`);
-	const { settings } = settingsFromEnv(parseDotEnv(readFileSync(envPath, "utf8")));
+	const problems: string[] = [];
+	const { settings } = settingsFromEnv(parseDotEnv(readFileSync(envPath, "utf8"), problems));
+	if (problems.length) throw new Error(`${shown}: ${problems.join("; ")}`);
 	const s3: S3Config = { ...mergeSettings(settings).s3, bucket, prefix: "" };
 	const missing = (
 		[
@@ -51,10 +53,12 @@ async function main(): Promise<void> {
 	const mainJs = join(root, "dist", "plugin", "main.js");
 	const page = join(root, "dist", "setup.html");
 	if (!existsSync(mainJs) || !existsSync(page)) throw new Error("dist/ is incomplete: run `npm run build:no-env` first");
-	const secrets = bakedSecretsIn(readFileSync(mainJs, "utf8"));
-	if (secrets.length) {
+	// Not only credentials: a server address or account name has no place in a public download either.
+	const baked = bakedIntoBuild();
+	if (baked.settings) {
+		const what = baked.secrets.length ? baked.secrets.join(", ") : "settings from an env file";
 		throw new Error(
-			`dist/plugin/main.js contains ${secrets.join(", ")}, and a website bucket is readable by anyone who can reach it. ` +
+			`dist/plugin/main.js contains ${what}, and a website bucket is readable by anyone who can reach it. ` +
 				"Rebuild with `npm run build:no-env`, then publish.",
 		);
 	}
