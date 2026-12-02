@@ -4,6 +4,14 @@ import { expectStatus, HttpClient, HttpError, HttpResponse, rateLimitOf, respons
 import { base64Encode, concatBytes, normalizeKey, sha1Hex, utf8 } from "../util";
 import type { Backend, RemoteEntry } from "./types";
 
+interface TreeItem {
+	path: string;
+	mode: string;
+	type: string;
+	sha: string;
+	size?: number;
+}
+
 interface TreeChange {
 	path: string;
 	mode: string;
@@ -65,17 +73,15 @@ export class GitHubBackend implements Backend {
 		}
 		this.headCommit = responseJson(expectStatus(ref, [200], "Reading branch")).object.sha;
 		const commit = responseJson(expectStatus(await this.call("GET", `/git/commits/${this.headCommit}`), [200], "Reading commit"));
-		this.baseTree = commit.tree.sha;
-		const tree = responseJson(
-			expectStatus(await this.call("GET", `/git/trees/${this.baseTree}?recursive=1`), [200], "Listing repository"),
-		);
-		if (tree.truncated) throw new Error("Repository tree is too large for GitHub's listing API");
-		const listPrefix = this.prefix ? this.prefix + "/" : "";
-		for (const item of tree.tree as { path: string; mode: string; type: string; sha: string; size?: number }[]) {
-			if (item.type === "blob") this.treeBlobs.add(item.sha);
+		const root: string = (this.baseTree = commit.tree.sha);
+		// Commits still build on the whole tree; only the vault's folder is listed.
+		const vaultTree = this.prefix ? await this.subtree(root, this.prefix) : root;
+		if (!vaultTree) return out;
+		for (const item of await this.listTree(vaultTree)) {
 			// Skip folders, submodules and symlinks.
-			if (item.type !== "blob" || item.mode === "120000" || !item.path.startsWith(listPrefix)) continue;
-			const rawKey = item.path.slice(listPrefix.length);
+			if (item.type !== "blob" || item.mode === "120000") continue;
+			this.treeBlobs.add(item.sha);
+			const rawKey = item.path;
 			const key = normalizeKey(rawKey);
 			this.modes.set(key, item.mode);
 			out.set(key, { rev: item.sha, size: item.size, ...(key !== rawKey ? { raw: rawKey } : {}) });
@@ -155,6 +161,40 @@ export class GitHubBackend implements Backend {
 		const repo = responseJson(expectStatus(res, [200], "Reading repository"));
 		if (repo.permissions && !repo.permissions.push) throw new Error("The token can read but not write this repository");
 		return `Connected to ${repo.full_name}${repo.private ? " (private)" : ""}, branch ${this.cfg.branch}`;
+	}
+
+	/** The tree of the folder at `path`, or null while the vault's folder does not exist yet. */
+	private async subtree(root: string, path: string): Promise<string | null> {
+		let sha = root;
+		for (const name of path.split("/")) {
+			const folder = (await this.readTree(sha, false)).tree.find((item) => item.path === name && item.type === "tree");
+			if (!folder) return null;
+			sha = folder.sha;
+		}
+		return sha;
+	}
+
+	/**
+	 * Everything below a tree, with paths relative to it. GitHub cuts a recursive listing off at 100,000 entries
+	 * or 7 MB, so a listing it truncated is read again one folder at a time.
+	 */
+	private async listTree(sha: string, base = ""): Promise<TreeItem[]> {
+		const all = await this.readTree(sha, true);
+		if (!all.truncated) return all.tree.map((item) => ({ ...item, path: base + item.path }));
+		const top = await this.readTree(sha, false);
+		if (top.truncated) throw new Error(`The folder ${base || "/"} holds too many files for GitHub's listing API`);
+		const out: TreeItem[] = [];
+		for (const item of top.tree) {
+			const path = base + item.path;
+			if (item.type === "tree") out.push({ ...item, path }, ...(await this.listTree(item.sha, path + "/")));
+			else out.push({ ...item, path });
+		}
+		return out;
+	}
+
+	private async readTree(sha: string, recursive: boolean): Promise<{ tree: TreeItem[]; truncated?: boolean }> {
+		const res = await this.call("GET", `/git/trees/${sha}${recursive ? "?recursive=1" : ""}`);
+		return responseJson(expectStatus(res, [200], "Listing repository"));
 	}
 
 	/** The Git Data API refuses to work on an empty repository; the contents API can create the first commit. */

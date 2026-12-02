@@ -399,22 +399,45 @@ describe("WebDAV conditional writes", () => {
 /**
  * A repository on GitHub's Git Data API: one branch whose tree starts with `files` (path -> content).
  * `refStatus` answers the branch update, to stand in for another device's push or branch protection.
+ * A tree listing longer than `maxListed` entries comes back truncated, as GitHub's does past 100,000.
  */
-function gitHubRepo(files: Record<string, string>) {
+function gitHubRepo(files: Record<string, string>, maxListed = Infinity) {
 	const repo = { refStatus: 200, refMessage: "" };
 	const requests: HttpRequest[] = [];
 	let ids = 0;
+	// Folder trees: "t0" is the root, the others are numbered in the order they are first seen.
+	const folders = [""];
+	for (const p of Object.keys(files)) {
+		const parts = p.split("/");
+		for (let i = 1; i < parts.length; i++) {
+			const folder = parts.slice(0, i).join("/");
+			if (!folders.includes(folder)) folders.push(folder);
+		}
+	}
+	const entries = async (folder: string, recursive: boolean) => {
+		const below = folder ? folder + "/" : "";
+		const inside = (p: string) => p.startsWith(below) && (recursive || !p.slice(below.length).includes("/"));
+		const trees = folders
+			.filter((f) => f && inside(f))
+			.map((f) => ({ path: f.slice(below.length), mode: "040000", type: "tree", sha: `t${folders.indexOf(f)}` }));
+		const blobs = await Promise.all(
+			Object.entries(files)
+				.filter(([p]) => inside(p))
+				.map(async ([p, text]) => ({ path: p.slice(below.length), mode: "100644", type: "blob", sha: await blobSha(text) })),
+		);
+		return [...trees, ...blobs];
+	};
 	const http: HttpClient = async (req) => {
 		requests.push(req);
-		const path = new URL(req.url).pathname.replace(/^\/repos\/[^/]+\/[^/]+/, "");
+		const url = new URL(req.url);
+		const path = url.pathname.replace(/^\/repos\/[^/]+\/[^/]+/, "");
 		const route = `${req.method} ${path}`;
 		if (route === "GET /git/ref/heads/main") return reply(200, JSON.stringify({ object: { sha: "c0" } }));
 		if (route === "GET /git/commits/c0") return reply(200, JSON.stringify({ tree: { sha: "t0" } }));
-		if (route === "GET /git/trees/t0") {
-			const tree = await Promise.all(
-				Object.entries(files).map(async ([p, text]) => ({ path: p, mode: "100644", type: "blob", sha: await blobSha(text) })),
-			);
-			return reply(200, JSON.stringify({ tree, truncated: false }));
+		const listed = /^GET \/git\/trees\/t(\d+)$/.exec(route);
+		if (listed && folders[Number(listed[1])] !== undefined) {
+			const tree = await entries(folders[Number(listed[1])], url.searchParams.get("recursive") === "1");
+			return reply(200, JSON.stringify({ tree: tree.slice(0, maxListed), truncated: tree.length > maxListed }));
 		}
 		if (route === "POST /git/blobs") return reply(201, JSON.stringify({ sha: await blobSha(atob(JSON.parse(String(req.body)).content)) }));
 		if (route === "POST /git/trees" || route === "POST /git/commits") return reply(201, JSON.stringify({ sha: `n${++ids}` }));
@@ -448,6 +471,44 @@ describe("GitHub", () => {
 		await retry.list();
 		await retry.put("new.md", utf8Buffer("fresh"));
 		assert.equal(blobUploads(requests), 1, "uploaded earlier in this session");
+	});
+
+	test("lists only the vault's folder of a larger repository and commits into it", async () => {
+		const { http, requests } = gitHubRepo(
+			{ "README.md": "r", "notes/other.md": "o", "notes/vault/a.md": "a", "notes/vault/sub/b.md": "b", "code/x.ts": "x" },
+			3,
+		);
+		const gh = new GitHubBackend({ ...GH, repo: "prefixed", prefix: "notes/vault" }, http);
+		const listing = await gh.list();
+		assert.deepEqual([...listing.keys()].sort(), ["a.md", "sub/b.md"]);
+		assert.equal(listing.get("a.md")!.rev, await blobSha("a"));
+		const recursive = requests.filter((r) => r.url.includes("recursive=1")).map((r) => new URL(r.url).pathname.split("/").pop());
+		assert.ok(!recursive.includes("t0"), "the whole repository is never listed");
+
+		await gh.put("c.md", utf8Buffer("c"));
+		await gh.flush();
+		const tree = JSON.parse(String(requests.find((r) => r.method === "POST" && r.url.endsWith("/git/trees"))!.body));
+		assert.equal(tree.base_tree, "t0", "the commit keeps the rest of the repository");
+		assert.deepEqual(
+			tree.tree.map((c: { path: string }) => c.path),
+			["notes/vault/c.md"],
+		);
+	});
+
+	test("a vault folder that does not exist yet lists as empty", async () => {
+		const { http } = gitHubRepo({ "notes/other.md": "o" });
+		assert.equal((await new GitHubBackend({ ...GH, prefix: "notes/vault" }, http).list()).size, 0);
+	});
+
+	test("a listing GitHub truncated is read again one folder at a time", async () => {
+		const files = { "a.md": "a", "b.md": "b", "d1/x.md": "x", "d1/y.md": "y", "d2/z.md": "z" };
+		const { http } = gitHubRepo(files, 4);
+		const listing = await new GitHubBackend(GH, http).list();
+		assert.deepEqual([...listing.keys()].sort(), Object.keys(files));
+		assert.equal(listing.get("d1/y.md")!.rev, await blobSha("y"));
+
+		const { http: crowded } = gitHubRepo(files, 1);
+		await assert.rejects(new GitHubBackend(GH, crowded).list(), /folder \/ holds too many files/);
 	});
 
 	test("a protected branch keeps GitHub's own reason", async () => {
