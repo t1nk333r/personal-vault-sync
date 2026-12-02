@@ -5,8 +5,10 @@ import {
 	BACKEND_FIELDS,
 	BACKEND_LABELS,
 	BackendKind,
+	clampOption,
 	DEFAULT_SETTINGS,
 	DeepPartial,
+	NumberOption,
 	Settings,
 	SYNC_OPTION_ENV,
 	SyncOptions,
@@ -94,9 +96,12 @@ export function settingsFromEnv(env: Record<string, string>): EnvSettings {
 			if (b === null) warnings.push(`${name}=${raw} is not true/false`);
 			else settings[key] = b;
 		} else if (typeof def === "number") {
-			const n = Number(raw);
-			if (!Number.isFinite(n) || n < 0) warnings.push(`${name}=${raw} is not a number`);
-			else settings[key] = n;
+			const n = clampOption(key as NumberOption, raw.trim() === "" ? NaN : Number(raw));
+			if (n === null) warnings.push(`${name}=${raw} is not a number`);
+			else {
+				if (n !== Number(raw)) warnings.push(`${name}=${raw} is more than ${n}; using ${n}`);
+				settings[key] = n;
+			}
 		} else {
 			settings[key] = raw;
 		}

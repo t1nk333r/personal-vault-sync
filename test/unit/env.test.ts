@@ -84,6 +84,13 @@ test("settingsFromEnv warns instead of guessing", () => {
 	assert.equal(settingsFromEnv({ SYNC_BACKEND: " GitHub ", WEBDAV_URL: "x", COUCHDB_URL: "y" }).settings.backend, "github");
 });
 
+test("settingsFromEnv caps timer options at what a timer can wait", () => {
+	const { settings, warnings } = settingsFromEnv({ SYNC_INTERVAL_MINUTES: "99999999", SYNC_DELETE_SAFETY_LIMIT: "100000" });
+	assert.equal(settings.intervalMinutes, 35791);
+	assert.equal(settings.deleteSafetyLimit, 100000);
+	assert.deepEqual(warnings, ["SYNC_INTERVAL_MINUTES=99999999 is more than 35791; using 35791"]);
+});
+
 test("settingsToEnv round-trips through parseDotEnv and settingsFromEnv", () => {
 	const config: SetupConfig = {
 		backend: "s3",

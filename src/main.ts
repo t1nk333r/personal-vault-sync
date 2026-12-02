@@ -1,12 +1,13 @@
 import { Notice, Platform, Plugin, TAbstractFile } from "obsidian";
 import { createBackend } from "./backends";
-import { DeepPartial, diffSettings, mergeSettings, remoteIdentity, Settings, validateBackend } from "./config";
+import { DeepPartial, diffSettings, MAX_TIMER_MS, mergeSettings, remoteIdentity, Settings, targetProblem, validateBackend } from "./config";
 import { SyncAbort, SyncResult, SyncState, syncOnce } from "./engine";
 import { makePathFilter } from "./filter";
 import { VaultFs } from "./local-fs";
 import { obsidianHttp, parseXml } from "./obsidian-http";
 import { VaultSyncSettingTab } from "./settings-tab";
 import {
+	applySetup,
 	decodeSetup,
 	describeSetup,
 	isEncryptedSetup,
@@ -15,6 +16,7 @@ import {
 	PROTOCOL_ACTION,
 	SetupConfig,
 	SetupParams,
+	setupWarnings,
 } from "./setup-uri";
 import { confirmDialog, promptText, SetupQrModal } from "./ui";
 import { RateLimited } from "./http";
@@ -107,7 +109,7 @@ export default class VaultSyncPlugin extends Plugin {
 		if (this.intervalId !== null) window.clearInterval(this.intervalId);
 		this.intervalId = null;
 		const minutes = this.settings.intervalMinutes;
-		if (minutes > 0) this.intervalId = window.setInterval(() => void this.sync({ manual: false }), minutes * 60_000);
+		if (minutes > 0) this.intervalId = window.setInterval(() => void this.sync({ manual: false }), Math.min(minutes * 60_000, MAX_TIMER_MS));
 	}
 
 	// ---- syncing ----------------------------------------------------------------------------------
@@ -215,7 +217,7 @@ export default class VaultSyncPlugin extends Plugin {
 		this.changeTimer = window.setTimeout(() => {
 			this.changeTimer = null;
 			void this.sync({ manual: false });
-		}, delay * 1000);
+		}, Math.min(delay * 1000, MAX_TIMER_MS));
 	}
 
 	private report(result: SyncResult, manual: boolean): void {
@@ -331,14 +333,26 @@ export default class VaultSyncPlugin extends Plugin {
 			new Notice(`Could not read the setup link: ${errorMessage(e)}`);
 			return;
 		}
+		const next = applySetup(this.settings, config);
+		const problem = targetProblem(next);
+		if (problem) {
+			new Notice(`This setup link cannot be used: ${problem}`);
+			return;
+		}
 		const ok = await confirmDialog(this.app, {
 			title: "Use these sync settings?",
-			body: [...describeSetup(config), "They replace this device's current connection settings for that storage."],
+			body: [...describeSetup(config, this.settings), "Only import setup links from someone you trust."],
 			confirmText: "Import",
+			warning: setupWarnings(config).length > 0,
 		});
 		if (!ok) return;
-		this.settings = mergeSettings(this.settings, config);
+		this.settings = next;
 		await this.saveSettings();
+		const missing = validateBackend(next);
+		if (missing) {
+			new Notice(`Sync settings imported. Fill in the rest in Settings → Personal Vault Sync: ${missing}`);
+			return;
+		}
 		new Notice("Sync settings imported. Testing the connection…");
 		await this.testConnection();
 	}

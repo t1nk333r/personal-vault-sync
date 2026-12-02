@@ -1,7 +1,23 @@
 // Setup links: obsidian://personal-vault-sync?c=<config> or ?e=<encrypted config>.
 // Shared by the plugin (show / import) and the setup webapp (generate), so no Obsidian imports here.
 
-import { BACKEND_FIELDS, BACKEND_LABELS, BackendKind, DEFAULT_SETTINGS, DeepPartial, Settings, SYNC_OPTION_KEYS } from "./config";
+import {
+	ADDRESS_FIELDS,
+	BACKEND_FIELDS,
+	BACKEND_LABELS,
+	BackendKind,
+	clampOption,
+	DEFAULT_SETTINGS,
+	DeepPartial,
+	mergeSettings,
+	NumberOption,
+	remoteTarget,
+	serverIdentity,
+	Settings,
+	SYNC_OPTION_KEYS,
+	SYNC_OPTION_LABELS,
+	targetProblem,
+} from "./config";
 import { base64UrlDecode, base64UrlEncode, concatBytes, fromUtf8, toArrayBuffer, utf8 } from "./util";
 
 export const PROTOCOL_ACTION = "personal-vault-sync";
@@ -80,27 +96,69 @@ export async function decodeSetup(params: SetupParams, passphrase?: string): Pro
 	return sanitize(parsed);
 }
 
-/** Keep only known settings with the right types; a scanned code is not trusted to shape the settings object. */
+/**
+ * Keep only the chosen storage's settings and known options with the right types; a scanned code is not
+ * trusted to shape the settings object. Rejects server addresses that do not plainly say where they go.
+ */
 export function sanitize(input: unknown): SetupConfig {
 	if (!input || typeof input !== "object") throw new Error("The setup link holds no settings");
 	const src = input as Record<string, unknown>;
 	const out: Record<string, unknown> = {};
-	if (typeof src.backend === "string" && src.backend in BACKEND_LABELS) out.backend = src.backend as BackendKind;
-	for (const kind of Object.keys(BACKEND_LABELS) as BackendKind[]) {
-		const given = src[kind];
-		if (!given || typeof given !== "object") continue;
+	const kind = src.backend;
+	if (typeof kind !== "string" || !Object.prototype.hasOwnProperty.call(BACKEND_LABELS, kind)) {
+		throw new Error("The setup link does not say which storage to use");
+	}
+	out.backend = kind;
+	const given = src[kind];
+	if (given && typeof given === "object") {
 		const clean: Record<string, unknown> = {};
-		for (const [field, def] of Object.entries(DEFAULT_SETTINGS[kind])) {
+		for (const [field, def] of Object.entries(DEFAULT_SETTINGS[kind as BackendKind])) {
 			const value = (given as Record<string, unknown>)[field];
 			if (typeof value === typeof def) clean[field] = value;
+		}
+		const address = ADDRESS_FIELDS[kind as BackendKind];
+		if (address && typeof clean[address] === "string" && hidesServer(clean[address])) {
+			const label = BACKEND_FIELDS[kind as BackendKind].find((f) => f.key === address)?.label ?? address;
+			throw new Error(`The setup link's ${label.toLowerCase()} has characters that hide which server it points to`);
 		}
 		if (Object.keys(clean).length) out[kind] = clean;
 	}
 	for (const key of SYNC_OPTION_KEYS) {
-		if (typeof src[key] === typeof DEFAULT_SETTINGS[key]) out[key] = src[key];
+		const value = src[key];
+		const def = DEFAULT_SETTINGS[key];
+		if (typeof def === "number") {
+			const n = clampOption(key as NumberOption, value);
+			if (n !== null) out[key] = n;
+		} else if (typeof value === typeof def) {
+			out[key] = value;
+		}
 	}
-	if (!out.backend) throw new Error("The setup link does not say which storage to use");
+	const problem = targetProblem(mergeSettings(out as SetupConfig));
+	if (problem) throw new Error(`The setup link cannot be used: ${problem}`);
 	return out as SetupConfig;
+}
+
+/**
+ * True when the host part of an address could read as one server but connect to another: user info
+ * (`trusted.example@other.example`), backslashes or percent escapes the URL parser turns into other
+ * characters, and anything beyond printable ASCII (look-alike slashes and letters).
+ */
+function hidesServer(address: string): boolean {
+	const authority = /^(?:[a-z][a-z0-9+.-]*:\/\/)?([^/?#]*)/i.exec(address.trim())?.[1] ?? "";
+	return !/^[\x21-\x7e]*$/.test(authority) || /[@\\%]/.test(authority);
+}
+
+/**
+ * Settings after importing a setup link. When the link points the storage at a different server, the
+ * credentials saved for the old one are dropped instead of being sent to the new one.
+ */
+export function applySetup(current: Settings, config: SetupConfig): Settings {
+	const next = mergeSettings(current, config);
+	const kind = next.backend;
+	if (serverIdentity(current, kind) !== serverIdentity(next, kind)) {
+		Object.assign(next, { [kind]: mergeSettings({ [kind]: config[kind] })[kind] });
+	}
+	return next;
 }
 
 async function deriveKey(passphrase: string, salt: Uint8Array): Promise<CryptoKey> {
@@ -114,11 +172,39 @@ async function deriveKey(passphrase: string, salt: Uint8Array): Promise<CryptoKe
 	);
 }
 
-/** Human-readable lines describing what a setup link would configure (secrets masked). */
-export function describeSetup(config: SetupConfig): string[] {
+/** Settings in a setup link that need a second look before importing. */
+export function setupWarnings(config: SetupConfig): string[] {
+	const out: string[] = [];
+	if (config.syncConfigDir === true) {
+		out.push("Warning: this syncs plugins too. Plugins installed on other devices will be installed and run on this one.");
+	}
+	if (config.deleteSafetyLimit === 0) out.push("Warning: this turns off the deletion safety limit, so a sync can delete any number of files.");
+	return out;
+}
+
+/**
+ * Human-readable lines describing what a setup link would configure (secrets masked). With `current`,
+ * also says what changes on this device.
+ */
+export function describeSetup(config: SetupConfig, current?: Settings): string[] {
 	const kind = config.backend;
 	if (!kind) return [];
+	const after = applySetup(current ?? DEFAULT_SETTINGS, config);
 	const lines = [`Storage: ${BACKEND_LABELS[kind]}`];
+	const target = remoteTarget(after);
+	if (target) lines.push(`Sends the vault to: ${target}`);
+	if (current) {
+		const before = remoteTarget(current);
+		if (before && before !== target) lines.push(`Until now: ${before}`);
+		const oldServer = serverIdentity(current, kind);
+		if (oldServer !== null && oldServer !== serverIdentity(after, kind)) {
+			const old = current[kind] as unknown as Record<string, unknown>;
+			const cleared = BACKEND_FIELDS[kind].filter((f) => f.secret && old[f.key] && !(after[kind] as unknown as Record<string, unknown>)[f.key]);
+			if (cleared.length) {
+				lines.push(`This device's saved ${cleared.map((f) => f.label.toLowerCase()).join(" and ")} will be cleared: it was for a different server.`);
+			}
+		}
+	}
 	const group = (config[kind] ?? {}) as Record<string, unknown>;
 	for (const field of BACKEND_FIELDS[kind]) {
 		const value = group[field.key];
@@ -126,7 +212,19 @@ export function describeSetup(config: SetupConfig): string[] {
 		const shown = field.secret ? "••••••" : field.toggle ? (value ? "on" : "off") : String(value);
 		lines.push(`${field.label}: ${shown}`);
 	}
-	const options = SYNC_OPTION_KEYS.filter((k) => config[k] !== undefined);
-	if (options.length) lines.push(`Also sets: ${options.join(", ")}`);
-	return lines;
+	for (const key of SYNC_OPTION_KEYS) {
+		const value = config[key];
+		if (value === undefined) continue;
+		let shown: string;
+		if (typeof value === "boolean") shown = value ? "on" : "off";
+		else if (key === "excludePatterns") {
+			const patterns = String(value)
+				.split("\n")
+				.map((p) => p.trim())
+				.filter(Boolean);
+			shown = patterns.length ? patterns.join(", ") : "none";
+		} else shown = String(value);
+		lines.push(`${SYNC_OPTION_LABELS[key][0]}: ${shown}`);
+	}
+	return [...lines, ...setupWarnings(config)];
 }

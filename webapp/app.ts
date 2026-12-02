@@ -1,25 +1,26 @@
 // The setup page: a form over the shared settings schema that produces a setup link + QR code.
 // Bundled and inlined into dist/setup.html by scripts/build.ts.
 
-import { BACKEND_FIELDS, BACKEND_LABELS, BackendKind, mergeSettings, S3_PRESETS, SYNC_OPTION_KEYS, SyncOptions, validateBackend } from "../src/config";
+import {
+	BACKEND_FIELDS,
+	BACKEND_LABELS,
+	BackendKind,
+	clampOption,
+	mergeSettings,
+	NumberOption,
+	S3_PRESETS,
+	SYNC_OPTION_KEYS,
+	SYNC_OPTION_LABELS,
+	SYNC_OPTION_MAX,
+	validateBackend,
+} from "../src/config";
 import { parseDotEnv, settingsFromEnv, settingsToEnv } from "../src/env";
 import { drawQr } from "../src/qr";
-import { describeSetup, encodeSetupUri, pickForExport, SetupConfig } from "../src/setup-uri";
+import { describeSetup, encodeSetupUri, pickForExport, sanitize, SetupConfig } from "../src/setup-uri";
 import { errorMessage } from "../src/util";
 
 /** "owner/repo" of the plugin on GitHub, from package.json (scripts/build.ts). */
 declare const __PLUGIN_REPO__: string;
-
-const OPTION_LABELS: Record<keyof SyncOptions, [label: string, hint?: string]> = {
-	intervalMinutes: ["Sync every N minutes", "While Obsidian is open. 0 turns it off."],
-	syncOnStartup: ["Sync when Obsidian starts"],
-	syncOnResume: ["Sync when Obsidian comes back to the foreground"],
-	syncOnChangeDelaySeconds: ["Sync N seconds after edits", "0 turns it off."],
-	syncConfigDir: ["Also sync settings, themes and plugins", "The .obsidian folder, except the workspace layout and caches."],
-	excludePatterns: ["Exclude", "One pattern per line, e.g. Private/ or *.mp4"],
-	maxFileSizeMB: ["Largest file (MB)", "Bigger files are skipped."],
-	deleteSafetyLimit: ["Deletion safety limit", "Stop a sync that would delete more files than this. 0 turns it off."],
-};
 
 const settings = mergeSettings();
 let current: { link: string; env: string } | null = null;
@@ -91,7 +92,7 @@ function renderBackend(): void {
 
 function renderOptions(): void {
 	const rows = SYNC_OPTION_KEYS.map((key) => {
-		const [label, help] = OPTION_LABELS[key];
+		const [label, help] = SYNC_OPTION_LABELS[key];
 		const id = `option-${key}`;
 		const value = settings[key];
 		const row = el("div", { className: "row" });
@@ -103,10 +104,12 @@ function renderOptions(): void {
 			});
 			row.append(el("label", { className: "check", htmlFor: id }, box, label));
 		} else if (typeof value === "number") {
+			const max = SYNC_OPTION_MAX[key as NumberOption];
 			const input = el("input", { type: "number", id, min: "0", value: String(value) });
+			if (Number.isFinite(max)) input.max = String(max);
 			input.addEventListener("input", () => {
-				const n = Number(input.value);
-				if (input.value.trim() !== "" && Number.isFinite(n) && n >= 0) (settings[key] as number) = n;
+				const n = input.value.trim() === "" ? null : clampOption(key as NumberOption, Number(input.value));
+				if (n !== null) (settings[key] as number) = n;
 				invalidate();
 			});
 			row.append(el("label", { className: "title", htmlFor: id, textContent: label }), input);
@@ -144,6 +147,8 @@ async function makeCode(): Promise<void> {
 	button.disabled = true;
 	button.textContent = passphrase ? "Encrypting…" : "Making…";
 	try {
+		// The plugin runs every link through this; refuse here what it would refuse there.
+		sanitize(JSON.parse(JSON.stringify(config)));
 		const link = await encodeSetupUri(config, passphrase || undefined);
 		try {
 			drawQr($<HTMLCanvasElement>("qr"), link, 360);

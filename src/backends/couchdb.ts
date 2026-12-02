@@ -1,4 +1,4 @@
-import type { CouchDbConfig } from "../config";
+import { serverUrl, type CouchDbConfig } from "../config";
 import { basicAuth, changedDuringSync, expectStatus, HttpClient, HttpResponse, responseJson } from "../http";
 import { normalizeKey } from "../util";
 import type { Backend, RemoteEntry } from "./types";
@@ -24,7 +24,7 @@ export class CouchDbBackend implements Backend {
 		private readonly cfg: CouchDbConfig,
 		private readonly http: HttpClient,
 	) {
-		this.db = `${cfg.url.replace(/\/+$/, "")}/${encodeURIComponent(cfg.database)}`;
+		this.db = `${serverUrl(cfg.url).href.replace(/\/+$/, "")}/${encodeURIComponent(cfg.database)}`;
 		this.auth = basicAuth(cfg.username, cfg.password);
 	}
 

@@ -1,5 +1,5 @@
 import { App, PluginSettingTab, Setting } from "obsidian";
-import { BACKEND_FIELDS, BACKEND_LABELS, BackendKind, S3_PRESETS, Settings, SyncOptions } from "./config";
+import { BACKEND_FIELDS, BACKEND_LABELS, BackendKind, clampOption, NumberOption, S3_PRESETS, Settings, SYNC_OPTION_MAX, SyncOptions } from "./config";
 import type VaultSyncPlugin from "./main";
 
 export class VaultSyncSettingTab extends PluginSettingTab {
@@ -149,15 +149,16 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 		);
 	}
 
-	private numberSetting(key: keyof SyncOptions & NumberKeys, name: string, desc?: string): void {
+	private numberSetting(key: NumberOption, name: string, desc?: string): void {
 		const setting = new Setting(this.containerEl).setName(name);
 		if (desc) setting.setDesc(desc);
 		setting.addText((t) => {
 			t.inputEl.type = "number";
 			t.inputEl.min = "0";
+			if (Number.isFinite(SYNC_OPTION_MAX[key])) t.inputEl.max = String(SYNC_OPTION_MAX[key]);
 			t.setValue(String(this.plugin.settings[key])).onChange(async (v) => {
-				const n = Number(v);
-				if (v.trim() === "" || !Number.isFinite(n) || n < 0) return;
+				const n = v.trim() === "" ? null : clampOption(key, Number(v));
+				if (n === null) return;
 				this.plugin.settings[key] = n;
 				await this.plugin.saveSettings();
 			});
@@ -177,5 +178,4 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 }
 
 type KeysOfType<T, V> = { [K in keyof T]: T[K] extends V ? K : never }[keyof T];
-type NumberKeys = KeysOfType<Settings, number>;
 type BooleanKeys = KeysOfType<Settings, boolean>;

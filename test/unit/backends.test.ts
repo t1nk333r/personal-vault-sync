@@ -86,6 +86,15 @@ describe("S3 listing", () => {
 		const { http } = server(() => reply(200, portal));
 		await assert.rejects(new S3Backend(S3, http, nodeParseXml).list(), /<html> instead of <ListBucketResult>/);
 	});
+
+	test("puts the bucket in the host name only when it is a plain host label", async () => {
+		const { http, requests } = server(() => reply(200, listing("")));
+		await new S3Backend({ ...S3, endpoint: "s3.example.com", pathStyle: false }, http, nodeParseXml).list();
+		assert.match(requests[0].url, /^https:\/\/vault\.s3\.example\.com\/\?/);
+		const evil = new S3Backend({ ...S3, bucket: "evil.example/", pathStyle: false }, http, nodeParseXml);
+		await assert.rejects(evil.list(), /cannot be part of a host name/);
+		assert.equal(requests.length, 1);
+	});
 });
 
 const DAV = { url: "https://dav.example.com/remote.php/dav/files/me/Vault", username: "me", password: "not-a-secret" };

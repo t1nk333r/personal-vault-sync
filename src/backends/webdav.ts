@@ -1,4 +1,4 @@
-import type { WebDavConfig } from "../config";
+import { serverUrl, type WebDavConfig } from "../config";
 import { basicAuth, changedDuringSync, expectStatus, HttpClient, HttpResponse, responseText, sameEtag } from "../http";
 import { ancestorDirs, encodePath, normalizeKey, runPool } from "../util";
 import type { Backend, RemoteEntry, XmlParser } from "./types";
@@ -33,7 +33,7 @@ export class WebDavBackend implements Backend {
 		private readonly http: HttpClient,
 		private readonly parseXml: XmlParser,
 	) {
-		this.base = cfg.url.replace(/\/+$/, "") + "/";
+		this.base = serverUrl(cfg.url).href.replace(/\/+$/, "") + "/";
 		this.basePath = safeDecode(new URL(this.base).pathname).replace(/\/+$/, "");
 		this.auth = basicAuth(cfg.username, cfg.password);
 	}

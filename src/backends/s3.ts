@@ -1,5 +1,5 @@
 import type { S3Config } from "../config";
-import { trimSlashes } from "../config";
+import { s3Location, trimSlashes } from "../config";
 import { changedDuringSync, expectStatus, HttpClient, HttpRequest, HttpResponse, responseText, sameEtag } from "../http";
 import { encodePath, encodeSegment, hmacSha256, normalizeKey, sha256Hex, toHex } from "../util";
 import type { Backend, RemoteEntry, XmlParser } from "./types";
@@ -174,18 +174,13 @@ export class S3Backend implements Backend {
 		body: ArrayBuffer | undefined,
 		extraHeaders: Record<string, string>,
 	): Promise<HttpResponse> {
-		const endpoint = new URL(this.cfg.endpoint.includes("://") ? this.cfg.endpoint : `https://${this.cfg.endpoint}`);
-		const basePath = endpoint.pathname.replace(/\/+$/, "");
-		const host = this.cfg.pathStyle ? endpoint.host : `${this.cfg.bucket}.${endpoint.host}`;
-		const path =
-			basePath +
-			(this.cfg.pathStyle ? `/${encodeSegment(this.cfg.bucket)}` : "") +
-			`/${objectKey ? encodePath(objectKey) : ""}`;
+		const { protocol, host, path: bucketPath } = s3Location(this.cfg);
+		const path = `${bucketPath}/${objectKey ? encodePath(objectKey) : ""}`;
 		const queryString = Object.keys(query)
 			.sort()
 			.map((k) => `${encodeSegment(k)}=${encodeSegment(query[k])}`)
 			.join("&");
-		const url = `${endpoint.protocol}//${host}${path}${queryString ? `?${queryString}` : ""}`;
+		const url = `${protocol}//${host}${path}${queryString ? `?${queryString}` : ""}`;
 
 		const headers = await signV4({
 			method,

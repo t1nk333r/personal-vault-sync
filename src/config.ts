@@ -1,6 +1,8 @@
 // Settings shape shared by the plugin, the setup webapp and the build script.
 // Keep this file free of Obsidian imports so it can run in a plain browser/Node.
 
+import { encodeSegment, errorMessage } from "./util";
+
 export type BackendKind = "webdav" | "s3" | "github" | "couchdb";
 
 export const BACKEND_LABELS: Record<BackendKind, string> = {
@@ -140,28 +142,157 @@ export function trimSlashes(p: string): string {
 	return p.replace(/^\/+|\/+$/g, "");
 }
 
+/** A server address as typed, with https:// assumed when it has no scheme. Throws if it does not parse. */
+export function serverUrl(address: string): URL {
+	const text = address.trim();
+	return new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(text) ? text : `https://${text}`);
+}
+
+/** Bucket names that can be the first label of a host name (virtual-hosted requests). */
+const HOST_BUCKET = /^(?!.*\.\.)[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+
+/** Where S3 requests go: the endpoint, with the bucket in the path (path-style) or in the host name. */
+export function s3Location(cfg: S3Config): { protocol: string; host: string; path: string } {
+	const endpoint = serverUrl(cfg.endpoint);
+	const basePath = endpoint.pathname.replace(/\/+$/, "");
+	if (cfg.pathStyle) return { protocol: endpoint.protocol, host: endpoint.host, path: `${basePath}/${encodeSegment(cfg.bucket)}` };
+	if (!HOST_BUCKET.test(cfg.bucket)) {
+		throw new Error(
+			`Bucket "${cfg.bucket}" cannot be part of a host name. Turn on path-style URLs, or use 3–63 lowercase letters, digits, dots and hyphens.`,
+		);
+	}
+	return { protocol: endpoint.protocol, host: `${cfg.bucket}.${endpoint.host}`, path: basePath };
+}
+
+/** The field holding the server address, for backends where the user types one. */
+export const ADDRESS_FIELDS: Partial<Record<BackendKind, string>> = { webdav: "url", s3: "endpoint", couchdb: "url" };
+
+/** Where the active backend sends the vault, as shown before connecting; null if the settings do not say yet. */
+export function remoteTarget(s: Settings): string | null {
+	try {
+		switch (s.backend) {
+			case "webdav": {
+				if (!s.webdav.url.trim()) return null;
+				const u = serverUrl(s.webdav.url);
+				return `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, "")}`;
+			}
+			case "s3": {
+				if (!s.s3.endpoint.trim() || !s.s3.bucket) return null;
+				const { protocol, host, path } = s3Location(s.s3);
+				const prefix = trimSlashes(s.s3.prefix);
+				return `${protocol}//${host}${path}${prefix ? `/${prefix}` : ""}`;
+			}
+			case "github": {
+				const { owner, repo, branch } = s.github;
+				const prefix = trimSlashes(s.github.prefix);
+				if (!owner || !repo) return null;
+				return `https://github.com/${owner}/${repo}, branch ${branch}${prefix ? `, folder ${prefix}` : ""}`;
+			}
+			case "couchdb": {
+				if (!s.couchdb.url.trim()) return null;
+				const u = serverUrl(s.couchdb.url);
+				const db = s.couchdb.database ? `/${encodeURIComponent(s.couchdb.database)}` : "";
+				return `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, "")}${db}`;
+			}
+		}
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Who a backend's saved credentials are for: the server's scheme and host (GitHub: the repository).
+ * A setup link that changes it must not inherit them. Null when the settings do not name a server.
+ */
+export function serverIdentity(s: Settings, kind: BackendKind = s.backend): string | null {
+	try {
+		switch (kind) {
+			case "webdav":
+				return s.webdav.url.trim() ? serverUrl(s.webdav.url).origin : null;
+			case "s3":
+				return s.s3.endpoint.trim() ? serverUrl(s.s3.endpoint).origin : null;
+			case "github":
+				return s.github.owner && s.github.repo ? `${s.github.owner}/${s.github.repo}`.toLowerCase() : null;
+			case "couchdb":
+				return s.couchdb.url.trim() ? serverUrl(s.couchdb.url).origin : null;
+		}
+	} catch {
+		return null;
+	}
+}
+
+/** A problem with where the active backend points, or null. Fields that are still empty are not checked. */
+export function targetProblem(s: Settings): string | null {
+	const label = (key: string) => BACKEND_FIELDS[s.backend].find((f) => f.key === key)?.label ?? key;
+	const address = ADDRESS_FIELDS[s.backend];
+	if (address) {
+		const value = (s[s.backend] as unknown as Record<string, string>)[address];
+		if (value.trim()) {
+			let url: URL;
+			try {
+				url = serverUrl(value);
+			} catch {
+				return `${label(address)} is not a valid address`;
+			}
+			if (url.protocol !== "https:" && url.protocol !== "http:") return `${label(address)} must start with https:// or http://`;
+		}
+	}
+	if (s.backend === "s3" && s.s3.endpoint.trim() && s.s3.bucket) {
+		try {
+			s3Location(s.s3);
+		} catch (e) {
+			return errorMessage(e);
+		}
+	}
+	if (s.backend === "github") {
+		for (const key of ["owner", "repo"] as const) {
+			const name = s.github[key];
+			if (name && (!/^[A-Za-z0-9_.-]+$/.test(name) || name === "." || name === "..")) return `${label(key)} "${name}" is not a GitHub name`;
+		}
+	}
+	return null;
+}
+
 /** Returns a human-readable problem with the active backend's settings, or null if it looks usable. */
 export function validateBackend(s: Settings): string | null {
 	const missing = (fields: Record<string, string>) => {
 		const empty = Object.entries(fields).filter(([, v]) => !v.trim()).map(([k]) => k);
 		return empty.length ? `Missing ${empty.join(", ")}` : null;
 	};
-	switch (s.backend) {
-		case "webdav":
-			return missing({ URL: s.webdav.url });
-		case "s3":
-			return missing({
-				endpoint: s.s3.endpoint,
-				region: s.s3.region,
-				bucket: s.s3.bucket,
-				"access key ID": s.s3.accessKeyId,
-				"secret access key": s.s3.secretAccessKey,
-			});
-		case "github":
-			return missing({ token: s.github.token, owner: s.github.owner, repo: s.github.repo, branch: s.github.branch });
-		case "couchdb":
-			return missing({ URL: s.couchdb.url, database: s.couchdb.database });
-	}
+	const fields: Record<string, string> =
+		s.backend === "webdav"
+			? { URL: s.webdav.url }
+			: s.backend === "s3"
+				? {
+						endpoint: s.s3.endpoint,
+						region: s.s3.region,
+						bucket: s.s3.bucket,
+						"access key ID": s.s3.accessKeyId,
+						"secret access key": s.s3.secretAccessKey,
+					}
+				: s.backend === "github"
+					? { token: s.github.token, owner: s.github.owner, repo: s.github.repo, branch: s.github.branch }
+					: { URL: s.couchdb.url, database: s.couchdb.database };
+	return missing(fields) ?? targetProblem(s);
+}
+
+/** setTimeout/setInterval run a longer delay immediately, so the timer options stop at this. */
+export const MAX_TIMER_MS = 2 ** 31 - 1;
+
+export type NumberOption = { [K in keyof SyncOptions]: SyncOptions[K] extends number ? K : never }[keyof SyncOptions];
+
+/** Largest value of each numeric sync option. */
+export const SYNC_OPTION_MAX: Record<NumberOption, number> = {
+	intervalMinutes: Math.floor(MAX_TIMER_MS / 60_000),
+	syncOnChangeDelaySeconds: Math.floor(MAX_TIMER_MS / 1000),
+	maxFileSizeMB: Infinity,
+	deleteSafetyLimit: Infinity,
+};
+
+/** A numeric sync option brought down to its largest value, or null if `value` is not a number ≥ 0. */
+export function clampOption(key: NumberOption, value: unknown): number | null {
+	if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
+	return Math.min(value, SYNC_OPTION_MAX[key]);
 }
 
 export const SYNC_OPTION_KEYS: (keyof SyncOptions)[] = [
@@ -174,6 +305,18 @@ export const SYNC_OPTION_KEYS: (keyof SyncOptions)[] = [
 	"maxFileSizeMB",
 	"deleteSafetyLimit",
 ];
+
+/** How the setup webapp and the import dialog name each sync option, with an optional hint. */
+export const SYNC_OPTION_LABELS: Record<keyof SyncOptions, [label: string, hint?: string]> = {
+	intervalMinutes: ["Sync every N minutes", "While Obsidian is open. 0 turns it off."],
+	syncOnStartup: ["Sync when Obsidian starts"],
+	syncOnResume: ["Sync when Obsidian comes back to the foreground"],
+	syncOnChangeDelaySeconds: ["Sync N seconds after edits", "0 turns it off."],
+	syncConfigDir: ["Also sync settings, themes and plugins", "The .obsidian folder, except the workspace layout and caches."],
+	excludePatterns: ["Exclude", "One pattern per line, e.g. Private/ or *.mp4"],
+	maxFileSizeMB: ["Largest file (MB)", "Bigger files are skipped."],
+	deleteSafetyLimit: ["Deletion safety limit", "Stop a sync that would delete more files than this. 0 turns it off."],
+};
 
 /** The fields of `current` that differ from `base` (what is worth persisting on top of baked defaults). */
 export function diffSettings(current: Settings, base: Settings): DeepPartial<Settings> {
