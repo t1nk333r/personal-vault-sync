@@ -24,6 +24,8 @@ declare const __PLUGIN_REPO__: string;
 
 const settings = mergeSettings();
 let current: { link: string; env: string } | null = null;
+/** Counts form edits, so a code made from values changed while it was encrypted is never shown. */
+let generation = 0;
 
 function $<T extends HTMLElement>(id: string): T {
 	const node = document.getElementById(id);
@@ -136,6 +138,7 @@ function renderAll(): void {
 
 /** The code on screen no longer matches the form; making it again is explicit because encrypting is slow. */
 function invalidate(): void {
+	generation++;
 	current = null;
 	$("result").hidden = true;
 }
@@ -144,17 +147,22 @@ async function makeCode(): Promise<void> {
 	const button = $<HTMLButtonElement>("make");
 	const passphrase = $<HTMLInputElement>("passphrase").value;
 	const config: SetupConfig = pickForExport(settings);
+	const made = generation;
 	button.disabled = true;
 	button.textContent = passphrase ? "Encrypting…" : "Making…";
 	try {
 		// The plugin runs every link through this; refuse here what it would refuse there.
 		sanitize(JSON.parse(JSON.stringify(config)));
 		const link = await encodeSetupUri(config, passphrase || undefined);
+		if (made !== generation) return;
+		let fits = true;
 		try {
 			drawQr($<HTMLCanvasElement>("qr"), link, 360);
 		} catch {
-			throw new Error("These settings are too long for a QR code; shorten the exclude list or use the link instead.");
+			fits = false;
 		}
+		$("qr-wrap").hidden = !fits;
+		$("qr-too-long").hidden = fits;
 		current = { link, env: settingsToEnv(config) };
 		const problem = validateBackend(settings);
 		$("problem").hidden = !problem;
