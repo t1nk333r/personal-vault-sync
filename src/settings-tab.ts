@@ -1,5 +1,6 @@
 import { App, PluginSettingTab, Setting } from "obsidian";
 import { BACKEND_FIELDS, BACKEND_LABELS, BackendKind, clampOption, enteredValue, NumberOption, S3_PRESETS, Settings, SYNC_OPTION_MAX, SyncOptions } from "./config";
+import { excludeWarning } from "./filter";
 import type VaultSyncPlugin from "./main";
 
 export class VaultSyncSettingTab extends PluginSettingTab {
@@ -61,16 +62,18 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 			"Settings, themes and plugins",
 			`Also sync the ${this.app.vault.configDir} folder (except the workspace layout, caches and this plugin's own folder). Reload Obsidian on other devices after changes arrive.`,
 		);
-		new Setting(containerEl)
+		const exclude = new Setting(containerEl)
 			.setName("Exclude")
-			.setDesc("One pattern per line, e.g. Private/ or *.mp4 or **/drafts/*.md")
-			.addTextArea((t) => {
-				t.inputEl.rows = 4;
-				t.setValue(s.excludePatterns).onChange(async (v) => {
-					plugin.settings.excludePatterns = v;
-					await plugin.saveSettings();
-				});
+			.setDesc("One pattern per line, e.g. Private/ or *.mp4 or **/drafts/*.md");
+		const excludeWarn = exclude.descEl.createDiv({ cls: "mod-warning", text: excludeWarning(s.excludePatterns) });
+		exclude.addTextArea((t) => {
+			t.inputEl.rows = 4;
+			t.setValue(s.excludePatterns).onChange(async (v) => {
+				plugin.settings.excludePatterns = v;
+				excludeWarn.setText(excludeWarning(v));
+				await plugin.saveSettings();
 			});
+		});
 		this.numberSetting("maxFileSizeMB", "Largest file (MB)", "Bigger files are skipped. Phones may run out of memory above ~100 MB.");
 		this.numberSetting(
 			"deleteSafetyLimit",

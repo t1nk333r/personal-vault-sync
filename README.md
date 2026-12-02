@@ -219,7 +219,8 @@ device's `data.json` and win over baked ones.
 
 ### Excluding files
 
-Patterns follow `.gitignore` rules, applied to paths inside the vault:
+Patterns work like `.gitignore` lines, applied to paths inside the vault. Lines starting with `#`
+are comments.
 
 | Pattern          | Leaves out                                                        |
 | ---------------- | ----------------------------------------------------------------- |
@@ -229,6 +230,11 @@ Patterns follow `.gitignore` rules, applied to paths inside the vault:
 | `Archive/*.pdf`  | PDFs directly in the top-level `Archive` (an inner `/` anchors)   |
 | `**/drafts/*.md` | notes directly in any folder named `drafts`, including top level  |
 | `Inbox/**`       | everything under the top-level `Inbox`                            |
+| `[Pp]rivate/`    | every folder named `Private` or `private`                         |
+
+Two `.gitignore` features work differently, and the settings tab and setup page point out lines that
+use them: a line starting with `!` does not bring files back (it leaves out a file named `!...`), and a
+backslash separates folders like `/` instead of escaping the next character.
 
 Excluding a path only stops syncing it from now on. Copies already on other devices or on the remote
 are left as they are.

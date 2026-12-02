@@ -16,6 +16,7 @@ import {
 	validateBackend,
 } from "../src/config";
 import { parseDotEnv, settingsFromEnv, settingsToEnv } from "../src/env";
+import { excludeWarning } from "../src/filter";
 import { drawQr } from "../src/qr";
 import { describeSetup, encodeSetupUri, pickForExport, sanitize, SetupConfig } from "../src/setup-uri";
 import { errorMessage } from "../src/util";
@@ -118,11 +119,13 @@ function renderOptions(): void {
 			row.append(el("label", { className: "title", htmlFor: id, textContent: label }), input);
 		} else {
 			const area = el("textarea", { id, rows: 3, value, spellcheck: false });
+			const warning = el("p", { className: "hint warn", textContent: excludeWarning(value) });
 			area.addEventListener("input", () => {
 				(settings[key] as string) = area.value;
+				warning.textContent = excludeWarning(area.value);
 				invalidate();
 			});
-			row.append(el("label", { className: "title", htmlFor: id, textContent: label }), area);
+			row.append(el("label", { className: "title", htmlFor: id, textContent: label }), area, warning);
 		}
 		if (help) row.append(hint(help));
 		return row;

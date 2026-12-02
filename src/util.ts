@@ -137,16 +137,23 @@ export function normalizeKey(path: string): string {
 }
 
 /**
- * Compile gitignore-flavoured globs: `*` and `?` stay inside a path segment, `**` crosses them,
+ * Compile gitignore-style globs: `*`, `?` and `[...]` stay inside a path segment, `**` crosses them,
  * a trailing `/` means "this folder and everything in it", and a pattern without `/` matches
- * a file or folder name anywhere in the vault.
+ * a file or folder name anywhere in the vault. Unlike .gitignore, `!` does not re-include and
+ * a backslash separates folders instead of escaping; see unsupportedGlobs.
  */
 export function compileGlobs(patterns: string[]): (path: string) => boolean {
 	const regexes = patterns
-		.map((p) => p.trim())
+		// Paths are compared in normalizeKey's form; a name typed on macOS may arrive decomposed.
+		.map((p) => p.trim().normalize("NFC").replace(/[\u00A0\u202F]/g, " "))
 		.filter((p) => p && !p.startsWith("#"))
 		.map(globToRegExp);
 	return (path) => regexes.some((r) => r.test(path));
+}
+
+/** Pattern lines whose .gitignore meaning these globs do not share: a leading `!`, or a backslash escape. */
+export function unsupportedGlobs(patterns: string[]): string[] {
+	return patterns.map((p) => p.trim()).filter((p) => !p.startsWith("#") && (p.startsWith("!") || p.includes("\\")));
 }
 
 function globToRegExp(pattern: string): RegExp {
@@ -163,10 +170,37 @@ function globToRegExp(pattern: string): RegExp {
 			i += slashAfter ? 2 : 1;
 		} else if (c === "*") re += "[^/]*";
 		else if (c === "?") re += "[^/]";
-		else re += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+		else {
+			const cls = c === "[" ? charClass(p, i) : null;
+			if (cls) {
+				re += cls[0];
+				i = cls[1];
+			} else re += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+		}
 	}
-	// Matching a folder also matches everything inside it.
-	return new RegExp((anchored ? "^" : "^(?:.*/)?") + re + "(?:/.*)?$");
+	// Matching a folder also matches everything inside it. The u flag lets ? and [...] take a whole emoji.
+	return new RegExp((anchored ? "^" : "^(?:.*/)?") + re + "(?:/.*)?$", "u");
+}
+
+/**
+ * The `[...]` class starting at p[start], as a regex that never matches `/`, and the index of its `]`.
+ * `[!...]` and `[^...]` negate, and a `]` right after the opening is part of the set, as in .gitignore.
+ * Null when there is no closing `]` or the set is invalid (a reversed range): then `[` is literal.
+ */
+function charClass(p: string, start: number): [string, number] | null {
+	let i = start + 1;
+	const negated = p[i] === "!" || p[i] === "^";
+	if (negated) i++;
+	const end = p.indexOf("]", p[i] === "]" ? i + 1 : i);
+	if (end < 0) return null;
+	const set = p.slice(i, end).replace(/[\\\]\[^]/g, "\\$&");
+	const cls = negated ? `[^/${set}]` : `(?!/)[${set}]`;
+	try {
+		new RegExp(cls, "u");
+	} catch {
+		return null;
+	}
+	return [cls, end];
 }
 
 /** Longest file name, in UTF-8 bytes, on Android and Apple file systems (NTFS counts 255 UTF-16 units, never more). */

@@ -14,6 +14,7 @@ import {
 	normalizeKey,
 	removeEmptyDirs,
 	runPool,
+	unsupportedGlobs,
 	utf8,
 } from "../../src/util";
 
@@ -61,6 +62,38 @@ test("compileGlobs: ?, comments, blanks and regex characters", () => {
 	assert.ok(!m("aab (1).md"));
 	assert.ok(!m("# a comment"));
 	assert.ok(!compileGlobs([])("anything.md"));
+});
+
+test("compileGlobs: [...] classes, never across a folder", () => {
+	const m = compileGlobs(["[Pp]rivate/", "draft[0-9].md", "x[!a-c].md", "y[^a].md", "[]]z.md"]);
+	assert.ok(m("Private/diary.md"));
+	assert.ok(m("Work/private/diary.md"));
+	assert.ok(!m("Xrivate/diary.md"));
+	assert.ok(m("draft7.md"));
+	assert.ok(!m("draftx.md"));
+	assert.ok(m("xd.md"));
+	assert.ok(!m("xb.md"));
+	assert.ok(!m("x/.md"), "a negated class does not match /");
+	assert.ok(m("yb.md") && !m("ya.md"));
+	assert.ok(m("]z.md"));
+	assert.ok(!compileGlobs(["a[/]b"])("a/b"), "a class never matches /");
+	// No closing bracket, or a reversed range: the brackets are plain characters.
+	assert.ok(compileGlobs(["[draft.md"])("[draft.md"));
+	assert.ok(compileGlobs(["[z-a].md"])("[z-a].md"));
+	// ? and a class take one whole character, even outside the Basic Multilingual Plane.
+	assert.ok(compileGlobs(["?.md"])("😀.md"));
+	assert.ok(compileGlobs(["[😀😁].md"])("😁.md"));
+});
+
+test("compileGlobs: a pattern typed decomposed matches the composed path", () => {
+	// macOS input often arrives as NFD; vault paths are compared in NFC (normalizeKey).
+	const nfd = "Re\u0301sume\u0301/";
+	assert.ok(compileGlobs([nfd])(normalizeKey("R\u00e9sum\u00e9/cv.md")));
+	assert.ok(compileGlobs(["Shot\u00A0*.png"])(normalizeKey("Shot\u00A0at 10.png")));
+});
+
+test("unsupportedGlobs flags .gitignore negation and escapes, not comments", () => {
+	assert.deepEqual(unsupportedGlobs(["*.pdf", "!keep.pdf", "\\#todo.md", "# C:\\notes", "Private/"]), ["!keep.pdf", "\\#todo.md"]);
 });
 
 test("conflictPath", () => {

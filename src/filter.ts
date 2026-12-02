@@ -1,4 +1,4 @@
-import { compileGlobs } from "./util";
+import { compileGlobs, unsupportedGlobs } from "./util";
 
 export interface FilterOptions {
 	/** The vault's config folder name, normally ".obsidian". */
@@ -17,6 +17,13 @@ const FINDER_ICON = "Icon\r";
 
 /** Inside the config folder: device-specific or regenerated files that would fight between devices. */
 const CONFIG_EXCLUDED = ["workspace.json", "workspace-mobile.json", "cache/"];
+
+/** What to tell someone whose exclude lines would not do what they do in .gitignore; "" when all is well. */
+export function excludeWarning(patterns: string): string {
+	const lines = unsupportedGlobs(patterns.split(/\r?\n/));
+	if (!lines.length) return "";
+	return `Unlike .gitignore, "!" does not bring files back and "\\" separates folders. Check: ${lines.join(", ")}`;
+}
 
 /** Returns a predicate telling whether a vault path takes part in sync. */
 export function makePathFilter(opts: FilterOptions): (path: string) => boolean {
