@@ -3,7 +3,7 @@
 
 import type { Backend, RemoteEntry } from "./backends/types";
 import { RateLimited } from "./http";
-import { conflictPath, errorMessage, fromUtf8, randomHex, runPool, sha256Hex, toArrayBuffer } from "./util";
+import { conflictPath, errorMessage, fromUtf8, hasDotSegment, randomHex, runPool, sha256Hex, toArrayBuffer } from "./util";
 
 export interface LocalEntry {
 	mtime: number;
@@ -208,6 +208,11 @@ export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; 
 		const l = localFiles.get(key);
 		const r = remoteFiles.get(key);
 		const snap = snapshot.get(key);
+		// Such a name cannot be sent as is (URLs resolve the folders away), and written here it could land outside the vault.
+		if (hasDotSegment(key)) {
+			result.skipped.push({ path: key, reason: 'has a folder named "." or ".." in its path' });
+			continue;
+		}
 		if ((l && l.size > req.maxFileSize) || (r?.size !== undefined && r.size > req.maxFileSize)) {
 			result.skipped.push({ path: key, reason: `larger than ${formatSize(req.maxFileSize)}` });
 			continue;

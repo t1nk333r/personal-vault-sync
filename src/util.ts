@@ -93,6 +93,11 @@ export function encodePath(path: string): string {
 	return path.split("/").map(encodeSegment).join("/");
 }
 
+/** True when a folder in the path is "." or "..", which URLs and file systems resolve rather than keep. */
+export function hasDotSegment(path: string): boolean {
+	return path.split("/").some((s) => s === "." || s === "..");
+}
+
 export function parentDir(path: string): string {
 	const i = path.lastIndexOf("/");
 	return i < 0 ? "" : path.slice(0, i);

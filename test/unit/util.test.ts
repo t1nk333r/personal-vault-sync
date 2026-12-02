@@ -11,6 +11,7 @@ import {
 	encodePath,
 	encodeSegment,
 	fromUtf8,
+	hasDotSegment,
 	normalizeKey,
 	removeEmptyDirs,
 	runPool,
@@ -126,6 +127,11 @@ test("encodeSegment and encodePath follow RFC 3986", () => {
 	assert.equal(encodeSegment("It's (done)!*"), "It%27s%20%28done%29%21%2A");
 	assert.equal(encodeSegment("a/b"), "a%2Fb");
 	assert.equal(encodePath("Notes/\u00dcn\u00ef c\u00f6d\u00e9 #1.md"), "Notes/%C3%9Cn%C3%AF%20c%C3%B6d%C3%A9%20%231.md");
+});
+
+test("hasDotSegment finds folders named . or .., not dots in names", () => {
+	for (const p of [".", "..", "./a.md", "a/../b.md", "a/.", "notes/.."]) assert.ok(hasDotSegment(p), p);
+	for (const p of ["", "a.md", ".obsidian/app.json", "...md", "a/..b/c.md", "x./y"]) assert.ok(!hasDotSegment(p), p);
 });
 
 test("ancestorDirs", () => {

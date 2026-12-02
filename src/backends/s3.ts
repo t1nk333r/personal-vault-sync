@@ -1,7 +1,7 @@
 import type { S3Config } from "../config";
 import { s3Location, trimSlashes } from "../config";
 import { changedDuringSync, expectStatus, HttpClient, HttpRequest, HttpResponse, responseText, sameEtag } from "../http";
-import { encodePath, encodeSegment, errorMessage, hmacSha256, normalizeKey, sha256Hex, toHex } from "../util";
+import { encodePath, encodeSegment, errorMessage, hasDotSegment, hmacSha256, normalizeKey, sha256Hex, toHex } from "../util";
 import type { Backend, RemoteEntry, XmlParser } from "./types";
 import { childElements, childText, documentRoot } from "./xml";
 
@@ -206,6 +206,8 @@ export class S3Backend implements Backend {
 		body: ArrayBuffer | undefined,
 		extraHeaders: Record<string, string>,
 	): Promise<HttpResponse> {
+		// The transport would resolve "." and ".." away after signing, and the server would refuse the signature.
+		if (hasDotSegment(objectKey)) throw new Error(`"${objectKey}" has a folder named "." or "..", which S3 requests cannot carry`);
 		const { protocol, host, path: bucketPath } = s3Location(this.cfg);
 		const path = `${bucketPath}/${objectKey ? encodePath(objectKey) : ""}`;
 		const queryString = Object.keys(query)

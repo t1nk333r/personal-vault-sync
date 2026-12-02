@@ -474,6 +474,22 @@ describe("syncOnce", () => {
 		assert.ok(!a.vault.files.has("remote-big.bin"));
 	});
 
+	it("skips remote names with . or .. folders instead of resolving them", async () => {
+		// A CouchDB document or a key written by another tool; "../x.md" written locally would leave the vault.
+		const remote = new MemoryRemote().set("../escape.md", "x").set("Notes/../Plan.md", "y").set("./z.md", "z").set("Notes/ok.md", "ok");
+		const a = new Device(remote);
+		const result = await a.sync();
+		assert.deepEqual(result.downloaded, ["Notes/ok.md"]);
+		assert.deepEqual(result.skipped.map((s) => s.path).sort(), ["../escape.md", "./z.md", "Notes/../Plan.md"]);
+		assert.match(result.skipped[0].reason, /folder named "\." or "\.\."/);
+		assert.deepEqual(remote.calls.filter((c) => c.startsWith("get ")), ["get Notes/ok.md"]);
+		assert.deepEqual([...a.vault.files.keys()], ["Notes/ok.md"]);
+		// They stay skipped, and nothing is deleted on either side.
+		const again = await a.sync();
+		assert.equal(again.skipped.length, 3);
+		for (const key of ["../escape.md", "./z.md", "Notes/../Plan.md", "Notes/ok.md"]) assert.ok(remote.files.has(key), key);
+	});
+
 	it("carries on past a file that fails, and retries it next time", async () => {
 		const { remote, a } = pair();
 		a.vault.set("bad.md", "x").set("good.md", "y");

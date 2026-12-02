@@ -97,6 +97,24 @@ test("addresses without a scheme mean https, and unusable ones are named by thei
 	);
 });
 
+test("a folder prefix cannot name . or .. folders", () => {
+	const s3 = { endpoint: "https://s3.example.com", bucket: "vault", accessKeyId: "k", secretAccessKey: "s" };
+	for (const prefix of [".", "./", "/./", "notes/..", "a/./b"]) {
+		assert.equal(
+			validateBackend(mergeSettings({ backend: "s3", s3: { ...s3, prefix } })),
+			'Folder in bucket cannot have a folder named "." or ".."; leave it empty to use the whole bucket',
+			prefix,
+		);
+	}
+	assert.equal(
+		validateBackend(mergeSettings({ backend: "github", github: { token: "t", owner: "o", repo: "r", prefix: "../vault" } })),
+		'Folder in repository cannot have a folder named "." or ".."; leave it empty to use the whole repository',
+	);
+	for (const prefix of ["", "/", "phone", ".vault/notes", "v1.2"]) {
+		assert.equal(validateBackend(mergeSettings({ backend: "s3", s3: { ...s3, prefix } })), null, prefix);
+	}
+});
+
 test("a bucket in the host name must be a plain host label", () => {
 	const s3 = { ...DEFAULT_SETTINGS.s3, endpoint: "https://s3.example.com/base/", bucket: "my.vault", pathStyle: false };
 	assert.deepEqual(s3Location(s3), { protocol: "https:", host: "my.vault.s3.example.com", path: "/base" });

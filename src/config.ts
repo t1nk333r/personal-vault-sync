@@ -1,7 +1,7 @@
 // Settings shape shared by the plugin, the setup webapp and the build script.
 // Keep this file free of Obsidian imports so it can run in a plain browser/Node.
 
-import { encodeSegment, errorMessage } from "./util";
+import { encodeSegment, errorMessage, hasDotSegment } from "./util";
 
 export type BackendKind = "webdav" | "s3" | "github" | "couchdb";
 
@@ -248,6 +248,9 @@ export function targetProblem(s: Settings): string | null {
 		} catch (e) {
 			return errorMessage(e);
 		}
+	}
+	if ((s.backend === "s3" || s.backend === "github") && hasDotSegment(trimSlashes(s[s.backend].prefix))) {
+		return `${label("prefix")} cannot have a folder named "." or ".."; leave it empty to use the whole ${s.backend === "s3" ? "bucket" : "repository"}`;
 	}
 	if (s.backend === "github") {
 		for (const key of ["owner", "repo"] as const) {
