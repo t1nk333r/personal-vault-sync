@@ -69,6 +69,28 @@ describe("S3 listing", () => {
 		assert.match(requests[0].url, /[?&]encoding-type=url(&|$)/);
 	});
 
+	test("continues after the last key when a cut-off listing has no continuation token", async () => {
+		const page = (keys: string[], truncated: boolean) =>
+			`<ListBucketResult ${S3_NS}>${keys.map(contents).join("")}<IsTruncated>${truncated}</IsTruncated></ListBucketResult>`;
+		const { http, requests } = server((req) =>
+			new URL(req.url).searchParams.get("start-after") === "b.md" ? reply(200, page(["c.md"], false)) : reply(200, page(["a.md", "b.md"], true)),
+		);
+		assert.deepEqual([...(await new S3Backend(S3, http, nodeParseXml).list()).keys()], ["a.md", "b.md", "c.md"]);
+		assert.equal(requests.length, 2);
+
+		// A server that ignores start-after too would send the first page forever.
+		const stuck = server(() => reply(200, page(["a.md", "b.md"], true)));
+		await assert.rejects(new S3Backend(S3, stuck.http, nodeParseXml).list(), /cut the listing short/);
+		assert.equal(stuck.requests.length, 2);
+	});
+
+	test("a web page at the endpoint is not taken for an empty bucket", async () => {
+		const page = () => reply(200, "<!doctype html><html><body>Garage</body></html>", { "content-type": "text/html; charset=utf-8" });
+		const s3 = new S3Backend(S3, server(page).http, nodeParseXml);
+		await assert.rejects(s3.test(), /not a web page \(it sent text\/html\)/);
+		await assert.rejects(s3.list(), /S3 API/);
+	});
+
 	test("leaves keys alone when the server ignores encoding-type", async () => {
 		const { http } = server(() => reply(200, listing(contents("a+b%20c.md"))));
 		assert.deepEqual([...(await new S3Backend(S3, http, nodeParseXml).list()).keys()], ["a+b%20c.md"]);

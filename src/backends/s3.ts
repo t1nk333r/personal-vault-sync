@@ -1,7 +1,7 @@
 import type { S3Config } from "../config";
 import { s3Location, trimSlashes } from "../config";
 import { changedDuringSync, expectStatus, HttpClient, HttpRequest, HttpResponse, responseText, sameEtag } from "../http";
-import { encodePath, encodeSegment, hmacSha256, normalizeKey, sha256Hex, toHex } from "../util";
+import { encodePath, encodeSegment, errorMessage, hmacSha256, normalizeKey, sha256Hex, toHex } from "../util";
 import type { Backend, RemoteEntry, XmlParser } from "./types";
 import { childElements, childText, documentRoot } from "./xml";
 
@@ -26,17 +26,21 @@ export class S3Backend implements Backend {
 		const out = new Map<string, RemoteEntry>();
 		const listPrefix = this.prefix ? this.prefix + "/" : "";
 		let token: string | undefined;
+		// Where to continue a cut-off listing whose server sent no continuation token.
+		let startAfter: string | undefined;
+		let more: boolean;
 		do {
 			// encoding-type=url keeps keys with characters XML 1.0 cannot carry (control characters) from
 			// breaking the whole listing.
 			const query: Record<string, string> = { "list-type": "2", "encoding-type": "url" };
 			if (listPrefix) query.prefix = listPrefix;
 			if (token) query["continuation-token"] = token;
-			const res = expectStatus(await this.request("GET", "", query), [200], "Listing bucket");
-			const doc = documentRoot(this.parseXml(responseText(res)), "ListBucketResult", "Listing bucket");
+			else if (startAfter) query["start-after"] = startAfter;
+			const doc = this.listing(expectStatus(await this.request("GET", "", query), [200], "Listing bucket"));
 			const decode = childText(doc, "EncodingType") === "url" ? decodeListedKey : (k: string) => k;
+			let last: string | undefined;
 			for (const item of childElements(doc, "Contents")) {
-				const fullKey = decode(childText(item, "Key") ?? "");
+				const fullKey = (last = decode(childText(item, "Key") ?? ""));
 				if (!fullKey.startsWith(listPrefix) || fullKey.endsWith("/")) continue;
 				const rawKey = fullKey.slice(listPrefix.length);
 				const key = normalizeKey(rawKey);
@@ -46,8 +50,16 @@ export class S3Backend implements Backend {
 					...(key !== rawKey ? { raw: rawKey } : {}),
 				});
 			}
-			token = childText(doc, "IsTruncated") === "true" ? childText(doc, "NextContinuationToken") : undefined;
-		} while (token);
+			more = childText(doc, "IsTruncated") === "true";
+			token = more ? childText(doc, "NextContinuationToken") : undefined;
+			if (more && !token) {
+				// A partial listing would make every file past the cut look deleted, so never stop on one.
+				if (last === undefined || last === startAfter) {
+					throw new Error("Listing bucket failed: the server cut the listing short without saying where to continue");
+				}
+				startAfter = last;
+			}
+		} while (more);
 		return out;
 	}
 
@@ -93,8 +105,20 @@ export class S3Backend implements Backend {
 		if (this.prefix) query.prefix = this.prefix + "/";
 		const res = await this.request("GET", "", query);
 		if (res.status === 404) throw new Error(`Bucket "${this.cfg.bucket}" not found`);
-		expectStatus(res, [200], "Listing bucket");
+		this.listing(expectStatus(res, [200], "Listing bucket"));
 		return `Connected to bucket "${this.cfg.bucket}"${this.prefix ? ` (folder ${this.prefix}/)` : ""}`;
+	}
+
+	/** The <ListBucketResult> of a listing response; anything else (a web page, say) is refused. */
+	private listing(res: HttpResponse): Element {
+		try {
+			return documentRoot(this.parseXml(responseText(res)), "ListBucketResult", "Listing bucket");
+		} catch (e) {
+			const type = res.headers["content-type"];
+			throw new Error(
+				`${errorMessage(e)}. Check that the endpoint is the S3 API, not a web page${type ? ` (it sent ${type.split(";")[0]})` : ""}.`,
+			);
+		}
 	}
 
 	private objectKey(key: string): string {
