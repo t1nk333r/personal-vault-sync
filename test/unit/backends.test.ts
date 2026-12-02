@@ -119,6 +119,28 @@ describe("S3 listing", () => {
 		await assert.rejects(new S3Backend(S3, http, nodeParseXml).list(), /<html> instead of <ListBucketResult>/);
 	});
 
+	test("learns the server's clock from Garage's 400 'Date is too old' and signs again", async () => {
+		// The phone's clock is two days behind; Garage refuses dates more than a day old.
+		const serverNow = () => Date.now() + 2 * 86_400_000;
+		const signedAt = (req: HttpRequest) => Date.parse(req.headers!["x-amz-date"].replace(/^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z$/, "$1-$2-$3T$4:$5:$6Z"));
+		const { http, requests } = server((req) =>
+			serverNow() - signedAt(req) > 86_400_000
+				? reply(400, "<Error><Code>InvalidRequest</Code><Message>Bad request: Date is too old</Message></Error>", { date: new Date(serverNow()).toUTCString() })
+				: reply(200, listing(contents("a.md"))),
+		);
+		const s3 = new S3Backend(S3, http, nodeParseXml);
+		assert.deepEqual([...(await s3.list()).keys()], ["a.md"]);
+		assert.equal(requests.length, 2);
+		assert.ok(Math.abs(signedAt(requests[1]) - serverNow()) < 60_000, "signed with the server's time");
+		await s3.list();
+		assert.equal(requests.length, 3, "the offset is kept for later requests");
+
+		// Wrong credentials on a server whose clock agrees: no second try.
+		const denied = server(() => reply(403, "<Error><Code>SignatureDoesNotMatch</Code></Error>", { date: new Date().toUTCString() }));
+		await assert.rejects(new S3Backend(S3, denied.http, nodeParseXml).list());
+		assert.equal(denied.requests.length, 1);
+	});
+
 	test("puts the bucket in the host name only when it is a plain host label", async () => {
 		const { http, requests } = server(() => reply(200, listing("")));
 		await new S3Backend({ ...S3, endpoint: "s3.example.com", pathStyle: false }, http, nodeParseXml).list();

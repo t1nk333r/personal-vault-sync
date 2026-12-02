@@ -9,7 +9,7 @@ import { childElements, childText, documentRoot } from "./xml";
 export class S3Backend implements Backend {
 	readonly batching = false;
 	private readonly prefix: string;
-	/** Server clock minus local clock, learned from RequestTimeTooSkewed errors (phones drift). */
+	/** Server clock minus local clock, learned from requests rejected for their date (phones drift). */
 	private clockOffsetMs = 0;
 	/** Cleared when the server mishandles If-Match / If-None-Match; writes then rely on expectRev alone. */
 	private conditions = true;
@@ -183,12 +183,20 @@ export class S3Backend implements Backend {
 		body?: ArrayBuffer,
 		extraHeaders: Record<string, string> = {},
 	): Promise<HttpResponse> {
-		let res = await this.send(method, objectKey, query, body, extraHeaders);
-		if (res.status === 403 && /RequestTimeTooSkewed/.test(responseText(res)) && res.headers["date"]) {
-			this.clockOffsetMs = Date.parse(res.headers["date"]) - Date.now();
-			res = await this.send(method, objectKey, query, body, extraHeaders);
-		}
-		return res;
+		const res = await this.send(method, objectKey, query, body, extraHeaders);
+		return this.learnClock(res) ? this.send(method, objectKey, query, body, extraHeaders) : res;
+	}
+
+	/** Takes the server's clock from a request rejected for its date; true when it is worth sending again. */
+	private learnClock(res: HttpResponse): boolean {
+		if (res.status !== 400 && res.status !== 403) return false;
+		const offset = Date.parse(res.headers["date"] ?? "") - Date.now();
+		if (!Number.isFinite(offset)) return false;
+		// AWS and MinIO answer 403 RequestTimeTooSkewed, Garage 400 "Date is too old". Signatures are only
+		// good for 15 minutes either way, so any rejection from a server that far off counts as well.
+		const skewed = /RequestTimeTooSkewed|too old|skew/i.test(responseText(res)) || Math.abs(offset - this.clockOffsetMs) > 15 * 60_000;
+		if (skewed) this.clockOffsetMs = offset;
+		return skewed;
 	}
 
 	private async send(
