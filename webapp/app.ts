@@ -109,12 +109,20 @@ function renderOptions(): void {
 			row.append(el("label", { className: "check", htmlFor: id }, box, label));
 		} else if (typeof value === "number") {
 			const max = SYNC_OPTION_MAX[key as NumberOption];
-			const input = el("input", { type: "number", id, min: "0", value: String(value) });
+			// Required, so a cleared field stops Make instead of quietly keeping the old value.
+			const input = el("input", { type: "number", id, min: "0", required: true, value: String(value) });
 			if (Number.isFinite(max)) input.max = String(max);
 			input.addEventListener("input", () => {
 				const n = input.value.trim() === "" ? null : clampOption(key as NumberOption, Number(input.value));
 				if (n !== null) (settings[key] as number) = n;
+				// The browser refuses negative, fractional and too large numbers itself, but takes 1e999.
+				input.setCustomValidity(n === null && input.value.trim() !== "" ? "Enter a number of 0 or more." : "");
 				invalidate();
+			});
+			// The options start folded away, where the browser could not point at the field.
+			input.addEventListener("invalid", () => {
+				const folded = input.closest("details");
+				if (folded) folded.open = true;
 			});
 			row.append(el("label", { className: "title", htmlFor: id, textContent: label }), input);
 		} else {
@@ -185,7 +193,9 @@ async function makeCode(): Promise<void> {
 	}
 }
 
-async function copy(text: string, button: HTMLButtonElement): Promise<void> {
+/** Copies `text`; if the browser refuses, says so and selects `fallback` (if any) for copying by hand. */
+async function copy(text: string, button: HTMLButtonElement, fallback?: HTMLTextAreaElement): Promise<void> {
+	let copied = true;
 	try {
 		await navigator.clipboard.writeText(text);
 	} catch {
@@ -193,12 +203,20 @@ async function copy(text: string, button: HTMLButtonElement): Promise<void> {
 		const area = el("textarea", { value: text });
 		document.body.append(area);
 		area.select();
-		document.execCommand("copy");
+		try {
+			copied = document.execCommand("copy");
+		} catch {
+			copied = false;
+		}
 		area.remove();
 	}
-	const label = button.textContent;
-	button.textContent = "Copied";
-	setTimeout(() => (button.textContent = label), 1500);
+	if (!copied && fallback) {
+		fallback.focus();
+		fallback.select();
+	}
+	const label = (button.dataset.label ??= button.textContent ?? "");
+	button.textContent = copied ? "Copied" : fallback ? "Not copied: it is selected above, copy it from there" : "Not copied: use Download .env";
+	setTimeout(() => (button.textContent = label), copied ? 1500 : 5000);
 }
 
 function setup(): void {
@@ -249,7 +267,7 @@ function setup(): void {
 		e.preventDefault();
 		void makeCode();
 	});
-	$("copy-link").addEventListener("click", (e) => current && void copy(current.link, e.target as HTMLButtonElement));
+	$("copy-link").addEventListener("click", (e) => current && void copy(current.link, e.target as HTMLButtonElement, $("link")));
 	$("copy-env").addEventListener("click", (e) => current && void copy(current.env, e.target as HTMLButtonElement));
 	$("download-env").addEventListener("click", () => {
 		if (!current) return;
