@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { clampOption, mergeSettings, SYNC_OPTION_MAX } from "../../src/config";
 import {
 	applySetup,
+	checkEncryptedSetup,
 	decodeSetup,
 	describeSetup,
 	encodeSetupUri,
@@ -12,7 +13,7 @@ import {
 	sanitize,
 	type SetupConfig,
 } from "../../src/setup-uri";
-import { base64UrlEncode, utf8 } from "../../src/util";
+import { base64UrlDecode, base64UrlEncode, concatBytes, toArrayBuffer, utf8 } from "../../src/util";
 
 const garage: SetupConfig = {
 	backend: "s3",
@@ -54,6 +55,47 @@ test("encrypted link round-trips and hides the secret", async () => {
 test("damaged links are reported as damaged", async () => {
 	await assert.rejects(decodeSetup({ e: base64UrlEncode(new Uint8Array(20)) }, "x"), /damaged/);
 	await assert.rejects(decodeSetup({ c: base64UrlEncode(utf8("{not json")) }), /damaged/);
+	// Shorter than salt, IV and the 16-byte GCM tag.
+	await assert.rejects(decodeSetup({ e: base64UrlEncode(new Uint8Array(16 + 12 + 15).fill(7)) }, "x"), /damaged/);
+	// A length no base64 text can have.
+	await assert.rejects(decodeSetup({ c: "abcde" }), /^Error: The setup link is damaged$/);
+});
+
+test("a cut or altered encrypted link is reported as damaged, not as a wrong passphrase", async () => {
+	const e = parseSetupUri(await encodeSetupUri(garage, "correct horse")).e ?? "";
+	assert.equal(base64UrlDecode(e)[0], 1);
+	const middle = e.length >> 1;
+	const altered = e.slice(0, middle) + (e[middle] === "A" ? "B" : "A") + e.slice(middle + 1);
+	for (const bad of [e.slice(0, -1), e.slice(0, -2), e.slice(0, -3), e.slice(0, -4), altered]) {
+		await assert.rejects(decodeSetup({ e: bad }, "correct horse"), /damaged/, bad.length.toString());
+	}
+	// Cuts that leave too few bytes, or text that is not base64, are found before asking for the passphrase.
+	await assert.rejects(checkEncryptedSetup({ e: e.slice(0, 40) }), /damaged/);
+	await assert.rejects(checkEncryptedSetup({ e: e.slice(0, -3) + "!" }), /damaged/);
+	await assert.doesNotReject(checkEncryptedSetup({ e }));
+});
+
+test("the passphrase unlocks however its accents were composed", async () => {
+	const uri = await encodeSetupUri(garage, "Ph\u01b0\u01a1ng");
+	assert.deepEqual(await decodeSetup(parseSetupUri(uri), "Phu\u031bo\u031bng"), garage);
+});
+
+test("encrypted links made by 0.1.0 still import", async () => {
+	// 0.1.0 wrote salt | iv | AES-GCM ciphertext, with no version byte or checksum.
+	const salt = new Uint8Array(16).fill(7);
+	const iv = new Uint8Array(12).fill(9);
+	const material = await crypto.subtle.importKey("raw", toArrayBuffer(utf8("pass")), "PBKDF2", false, ["deriveKey"]);
+	const key = await crypto.subtle.deriveKey(
+		{ name: "PBKDF2", hash: "SHA-256", salt: toArrayBuffer(salt), iterations: 600_000 },
+		material,
+		{ name: "AES-GCM", length: 256 },
+		false,
+		["encrypt"],
+	);
+	const sealed = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, toArrayBuffer(JSON.stringify(garage)));
+	const e = base64UrlEncode(concatBytes(salt, iv, sealed));
+	assert.deepEqual(await decodeSetup({ e }, "pass"), garage);
+	await assert.rejects(decodeSetup({ e }, "wrong"), /^Error: Wrong passphrase$/);
 });
 
 test("parseSetupUri accepts pasted links and rejects anything else", () => {

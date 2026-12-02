@@ -8,6 +8,7 @@ import { obsidianHttp, parseXml } from "./obsidian-http";
 import { VaultSyncSettingTab } from "./settings-tab";
 import {
 	applySetup,
+	checkEncryptedSetup,
 	decodeSetup,
 	describeSetup,
 	isEncryptedSetup,
@@ -330,7 +331,7 @@ export default class VaultSyncPlugin extends Plugin {
 		try {
 			config = await this.decodeWithPrompt(params);
 		} catch (e) {
-			new Notice(`Could not read the setup link: ${errorMessage(e)}`);
+			if (!(e instanceof SetupCancelled)) new Notice(errorMessage(e));
 			return;
 		}
 		const next = applySetup(this.settings, config);
@@ -360,6 +361,7 @@ export default class VaultSyncPlugin extends Plugin {
 	/** Asks for the passphrase (again after a wrong one) when the link is encrypted. */
 	private async decodeWithPrompt(params: SetupParams): Promise<SetupConfig> {
 		if (!isEncryptedSetup(params)) return decodeSetup(params);
+		await checkEncryptedSetup(params);
 		let error: string | undefined;
 		for (;;) {
 			const passphrase = await promptText(this.app, {
@@ -369,7 +371,11 @@ export default class VaultSyncPlugin extends Plugin {
 				submitText: "Unlock",
 				error,
 			});
-			if (passphrase === null) throw new Error("cancelled");
+			if (passphrase === null) throw new SetupCancelled();
+			if (!passphrase) {
+				error = "Enter the passphrase.";
+				continue;
+			}
 			try {
 				return await decodeSetup(params, passphrase);
 			} catch (e) {
@@ -379,6 +385,8 @@ export default class VaultSyncPlugin extends Plugin {
 		}
 	}
 }
+
+class SetupCancelled extends Error {}
 
 function list(items: string[], max = 5): string {
 	return items.slice(0, max).join(", ") + (items.length > max ? ` and ${items.length - max} more` : "");

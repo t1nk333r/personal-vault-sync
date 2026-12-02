@@ -26,6 +26,13 @@ export type SetupConfig = DeepPartial<Settings>;
 const PBKDF2_ITERATIONS = 600_000;
 const SALT_BYTES = 16;
 const IV_BYTES = 12;
+const TAG_BYTES = 16;
+const SEALED_MIN = SALT_BYTES + IV_BYTES + TAG_BYTES;
+// Encrypted links are FORMAT_VERSION, a checksum, then salt, IV and ciphertext. Links made by 0.1.0
+// have only the last three, so a damaged one cannot be told apart from a wrong passphrase.
+const FORMAT_VERSION = 1;
+const CHECK_BYTES = 4;
+const DAMAGED = "The setup link is damaged";
 
 /** The active backend's connection details plus any sync options changed from the defaults. */
 export function pickForExport(s: Settings): SetupConfig {
@@ -39,9 +46,10 @@ export async function encodeSetupUri(config: SetupConfig, passphrase?: string): 
 	if (!passphrase) return `obsidian://${PROTOCOL_ACTION}?c=${base64UrlEncode(json)}`;
 	const salt = crypto.getRandomValues(new Uint8Array(SALT_BYTES));
 	const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
-	const key = await deriveKey(passphrase, salt);
-	const sealed = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, toArrayBuffer(json));
-	return `obsidian://${PROTOCOL_ACTION}?e=${base64UrlEncode(concatBytes(salt, iv, sealed))}`;
+	const key = await deriveKey(passphrase.normalize("NFC"), salt);
+	const body = concatBytes(salt, iv, await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, toArrayBuffer(json)));
+	const bytes = concatBytes(new Uint8Array([FORMAT_VERSION]), await checksum(body), body);
+	return `obsidian://${PROTOCOL_ACTION}?e=${base64UrlEncode(bytes)}`;
 }
 
 export interface SetupParams {
@@ -71,18 +79,16 @@ export function isEncryptedSetup(params: SetupParams): boolean {
 export async function decodeSetup(params: SetupParams, passphrase?: string): Promise<SetupConfig> {
 	let json: string;
 	if (params.c) {
-		json = fromUtf8(base64UrlDecode(params.c));
+		json = fromUtf8(linkBytes(params.c));
 	} else if (params.e) {
+		const sealed = await unpack(params.e);
 		if (!passphrase) throw new Error("This setup link needs its passphrase");
-		const bytes = base64UrlDecode(params.e);
-		if (bytes.length <= SALT_BYTES + IV_BYTES) throw new Error("The setup link is damaged");
-		const salt = bytes.slice(0, SALT_BYTES);
-		const iv = bytes.slice(SALT_BYTES, SALT_BYTES + IV_BYTES);
-		const key = await deriveKey(passphrase, salt);
+		// Since FORMAT_VERSION 1 the passphrase is NFC, so it unlocks however the keyboard composed accents.
+		const key = await deriveKey(sealed.versioned ? passphrase.normalize("NFC") : passphrase, sealed.salt);
 		try {
-			json = fromUtf8(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, toArrayBuffer(bytes.slice(SALT_BYTES + IV_BYTES))));
+			json = fromUtf8(await crypto.subtle.decrypt({ name: "AES-GCM", iv: toArrayBuffer(sealed.iv) }, key, toArrayBuffer(sealed.data)));
 		} catch {
-			throw new Error("Wrong passphrase");
+			throw new Error(sealed.failure);
 		}
 	} else {
 		throw new Error("That is not a setup link");
@@ -91,9 +97,55 @@ export async function decodeSetup(params: SetupParams, passphrase?: string): Pro
 	try {
 		parsed = JSON.parse(json);
 	} catch {
-		throw new Error("The setup link is damaged");
+		throw new Error(DAMAGED);
 	}
 	return sanitize(parsed);
+}
+
+/** Throws when an encrypted link is visibly damaged, so that is said before asking for its passphrase. */
+export async function checkEncryptedSetup(params: SetupParams): Promise<void> {
+	if (params.e) await unpack(params.e);
+}
+
+interface Sealed {
+	salt: Uint8Array;
+	iv: Uint8Array;
+	data: Uint8Array;
+	versioned: boolean;
+	/** What it means when decryption fails. */
+	failure: string;
+}
+
+async function unpack(e: string): Promise<Sealed> {
+	const bytes = linkBytes(e);
+	const header = 1 + CHECK_BYTES;
+	const versioned = bytes[0] === FORMAT_VERSION;
+	if (versioned && bytes.length >= header + SEALED_MIN) {
+		const body = bytes.slice(header);
+		const check = await checksum(body);
+		if (check.every((b, i) => b === bytes[1 + i])) return split(body, true, "Wrong passphrase");
+	}
+	// A 0.1.0 link, or a damaged one. A 0.1.0 link starts with its random salt, so one in 256 of them
+	// looks versioned; only decryption can tell, and if it fails the link is most likely damaged.
+	if (bytes.length < SEALED_MIN) throw new Error(DAMAGED);
+	return split(bytes, false, versioned ? DAMAGED : "Wrong passphrase");
+}
+
+function split(bytes: Uint8Array, versioned: boolean, failure: string): Sealed {
+	const iv = SALT_BYTES + IV_BYTES;
+	return { salt: bytes.slice(0, SALT_BYTES), iv: bytes.slice(SALT_BYTES, iv), data: bytes.slice(iv), versioned, failure };
+}
+
+async function checksum(body: Uint8Array): Promise<Uint8Array> {
+	return new Uint8Array(await crypto.subtle.digest("SHA-256", toArrayBuffer(body))).slice(0, CHECK_BYTES);
+}
+
+function linkBytes(text: string): Uint8Array {
+	try {
+		return base64UrlDecode(text);
+	} catch {
+		throw new Error(DAMAGED);
+	}
 }
 
 /**
