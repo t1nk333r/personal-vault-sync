@@ -1,6 +1,6 @@
 {
   "name": "personal-vault-sync",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Obsidian plugin: sync a vault on desktop, iOS and Android with your own WebDAV, S3 (Garage), GitHub or CouchDB storage.",
   "homepage": "https://t1nk333r.github.io/personal-vault-sync/",
   "repository": {
