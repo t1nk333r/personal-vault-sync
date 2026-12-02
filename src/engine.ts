@@ -87,6 +87,8 @@ export interface SyncRequest {
 	concurrency?: number;
 	now?: () => Date;
 	onProgress?: (done: number, total: number) => void;
+	/** Asked before each step; once it says true the remaining steps are skipped (the plugin was unloaded). */
+	stopped?: () => boolean;
 }
 
 type LocalStatus = "absent" | "new" | "deleted" | "same" | "changed" | "maybe";
@@ -358,6 +360,7 @@ export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; 
 	};
 
 	const step = async (a: Action): Promise<void> => {
+		if (!halted && req.stopped?.()) halted = true;
 		if (!halted) {
 			try {
 				await run(a);

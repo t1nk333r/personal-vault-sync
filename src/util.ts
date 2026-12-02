@@ -121,9 +121,18 @@ export async function removeEmptyDirs(adapter: DirAdapter, dir: string): Promise
 	}
 }
 
-/** Canonical form used to match the same file across devices and servers. */
+/**
+ * Canonical form used to match the same file across devices and servers. Like Obsidian's normalizePath,
+ * it turns no-break spaces into plain ones: the vault names a downloaded file that way, so a remote key
+ * that kept them would look like a different file on the next sync.
+ */
 export function normalizeKey(path: string): string {
-	return path.normalize("NFC").replace(/\\/g, "/").replace(/\/{2,}/g, "/").replace(/^\/+|\/+$/g, "");
+	return path
+		.normalize("NFC")
+		.replace(/[\u00A0\u202F]/g, " ")
+		.replace(/\\/g, "/")
+		.replace(/\/{2,}/g, "/")
+		.replace(/^\/+|\/+$/g, "");
 }
 
 /**

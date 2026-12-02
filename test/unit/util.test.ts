@@ -17,6 +17,9 @@ test("normalizeKey", () => {
 	assert.equal(normalizeKey("/Notes//Daily\\2026.md/"), "Notes/Daily/2026.md");
 	// macOS and some servers hand back decomposed names; both must be the same key.
 	assert.equal(normalizeKey("Cafe\u0301.md"), "Caf\u00e9.md");
+	// A screenshot saved by macOS ("... at 10.00.00\u202FAM.png"): the vault stores it with a plain space.
+	assert.equal(normalizeKey("Shot at 10.00.00\u202FAM.png"), "Shot at 10.00.00 AM.png");
+	assert.equal(normalizeKey("a\u00A0b.md"), "a b.md");
 });
 
 test("compileGlobs: names without a slash match anywhere", () => {

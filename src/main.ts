@@ -1,10 +1,11 @@
-import { Notice, Platform, Plugin, TAbstractFile } from "obsidian";
+import { Notice, Platform, Plugin, TAbstractFile, TFile, TFolder } from "obsidian";
 import { createBackend } from "./backends";
 import { DeepPartial, diffSettings, MAX_TIMER_MS, mergeSettings, remoteIdentity, Settings, targetProblem, validateBackend } from "./config";
 import { SyncAbort, SyncResult, SyncState, syncOnce } from "./engine";
 import { makePathFilter } from "./filter";
 import { VaultFs } from "./local-fs";
 import { obsidianHttp, parseXml } from "./obsidian-http";
+import { OwnWrites, VaultChange } from "./own-writes";
 import { VaultSyncSettingTab } from "./settings-tab";
 import {
 	applySetup,
@@ -28,8 +29,8 @@ declare const __BAKED_SETTINGS__: DeepPartial<Settings>;
 const BAKED: DeepPartial<Settings> = __BAKED_SETTINGS__;
 
 const STARTUP_DELAY_MS = 3000;
-/** Our own writes fire vault events; ignore them for this long after a sync. */
-const QUIET_AFTER_SYNC_MS = 1500;
+/** A sync's own writes fire vault events, some only after it ends; they are told apart for this long. */
+const QUIET_AFTER_SYNC_MS = 5000;
 const MIN_RESUME_GAP_MS = 15_000;
 
 interface SyncOptions {
@@ -52,10 +53,22 @@ export default class VaultSyncPlugin extends Plugin {
 	private intervalId: number | null = null;
 	private changeTimer: number | null = null;
 	private statusBar: HTMLElement | null = null;
+	private settingTab: VaultSyncSettingTab | null = null;
+	/** Set once the plugin is disabled or reloaded; a sync still running stops at its next step. */
+	private unloaded = false;
+	/** Automatic syncs wait while the settings are open, so none runs against a half-typed address. */
+	private settingsOpen = false;
+	/** What the last sync wrote and deleted, to ignore the vault events it causes. */
+	private ownWrites: OwnWrites | null = null;
+	/** Vault events seen while a sync ran; any it did not cause start another sync after it. */
+	private heldChanges: VaultChange[] = [];
+	/** A sync for edits came due while another sync ran or the settings were open. */
+	private changeWaiting = false;
 
 	override async onload(): Promise<void> {
 		await this.loadSettings();
-		this.addSettingTab(new VaultSyncSettingTab(this.app, this));
+		this.settingTab = new VaultSyncSettingTab(this.app, this);
+		this.addSettingTab(this.settingTab);
 
 		this.addRibbonIcon("refresh-cw", "Sync vault now", () => void this.sync({ manual: true }));
 		this.addCommand({ id: "sync-now", name: "Sync now", callback: () => void this.sync({ manual: true }) });
@@ -78,18 +91,22 @@ export default class VaultSyncPlugin extends Plugin {
 		this.app.workspace.onLayoutReady(() => {
 			// Registered only now: while the vault loads, Obsidian fires a create event for every file.
 			for (const name of ["create", "modify", "delete", "rename"] as const) {
-				this.registerEvent(this.app.vault.on(name as "create", (file: TAbstractFile) => this.onVaultChange(file)));
+				this.registerEvent(this.app.vault.on(name as "create", (file: TAbstractFile) => this.onVaultChange(name, file)));
 			}
 			this.registerDomEvent(document, "visibilitychange", () => {
 				if (document.visibilityState !== "visible" || !this.settings.syncOnResume) return;
 				if (Date.now() - this.lastFinished > MIN_RESUME_GAP_MS) void this.sync({ manual: false });
 			});
 			this.scheduleInterval();
-			if (this.settings.syncOnStartup) window.setTimeout(() => void this.sync({ manual: false }), STARTUP_DELAY_MS);
+			if (this.settings.syncOnStartup) {
+				const startup = window.setTimeout(() => void this.sync({ manual: false }), STARTUP_DELAY_MS);
+				this.register(() => window.clearTimeout(startup));
+			}
 		});
 	}
 
 	override onunload(): void {
+		this.unloaded = true;
 		if (this.intervalId !== null) window.clearInterval(this.intervalId);
 		if (this.changeTimer !== null) window.clearTimeout(this.changeTimer);
 	}
@@ -116,36 +133,55 @@ export default class VaultSyncPlugin extends Plugin {
 	// ---- syncing ----------------------------------------------------------------------------------
 
 	async sync(opts: SyncOptions): Promise<void> {
+		if (this.unloaded) return;
 		if (this.running) {
 			if (opts.manual) new Notice("Vault sync is already running.");
 			return;
 		}
-		if (!opts.manual && Date.now() < this.pausedUntil) return;
-		const problem = validateBackend(this.settings);
+		if (!opts.manual && (Date.now() < this.pausedUntil || this.settingsOpen)) return;
+		// Edits in the settings tab during the sync then apply to the next one, not halfway through this one.
+		const settings = structuredClone(this.settings);
+		const problem = validateBackend(settings);
 		if (problem) {
 			if (opts.manual) new Notice(`Vault sync is not set up: ${problem}. Open Settings → Personal Vault Sync.`);
 			return;
 		}
 		this.running = true;
+		this.heldChanges = [];
 		this.setStatus("Syncing…");
 		const progress = opts.manual ? new Notice("Syncing vault…", 0) : null;
+		const local = new VaultFs(this.app, { includeConfigDir: settings.syncConfigDir, skipDirs: [this.pluginDir()] });
 		try {
+			const history = await this.loadState();
+			const remoteId = remoteIdentity(settings);
+			if (!opts.manual && history && history.remote !== remoteId) {
+				// A changed address may be a typo that points at other files; starting to sync with it is a deliberate step.
+				const message = "the storage settings changed since the last sync. Use Sync now to start syncing with the new storage.";
+				this.setStatus(`Not synced: ${message}`);
+				if (!this.lastAutoFailed) new Notice(`Vault sync paused: ${message}`, 15_000);
+				this.lastAutoFailed = true;
+				return;
+			}
 			const { result, state } = await syncOnce({
-				backend: createBackend(this.settings, obsidianHttp, parseXml, this.deviceLabel()),
-				local: new VaultFs(this.app, { includeConfigDir: this.settings.syncConfigDir, skipDirs: [this.pluginDir()] }),
-				state: await this.loadState(),
-				remoteId: remoteIdentity(this.settings),
+				backend: createBackend(settings, obsidianHttp, parseXml, this.deviceLabel()),
+				local,
+				state: history,
+				remoteId,
 				include: makePathFilter({
 					configDir: this.app.vault.configDir,
-					syncConfigDir: this.settings.syncConfigDir,
-					excludePatterns: this.settings.excludePatterns,
+					syncConfigDir: settings.syncConfigDir,
+					excludePatterns: settings.excludePatterns,
 					pluginId: this.manifest.id,
 				}),
-				maxFileSize: this.settings.maxFileSizeMB * 1024 * 1024,
-				deleteSafetyLimit: this.settings.deleteSafetyLimit,
+				maxFileSize: settings.maxFileSizeMB * 1024 * 1024,
+				deleteSafetyLimit: settings.deleteSafetyLimit,
 				force: opts.force,
 				onProgress: (done, total) => progress?.setMessage(`Syncing vault… ${done}/${total}`),
+				stopped: () => this.unloaded,
 			});
+			// A reloaded plugin may already be syncing; leaving the history alone is safe, as the files
+			// this run did sync are identical on both sides and match without a conflict next time.
+			if (this.unloaded) return;
 			await this.saveState(state);
 			this.pausedUntil = result.waitSeconds === undefined ? 0 : Date.now() + result.waitSeconds * 1000;
 			this.report(result, opts.manual);
@@ -165,6 +201,11 @@ export default class VaultSyncPlugin extends Plugin {
 			this.running = false;
 			this.lastFinished = Date.now();
 			this.quietUntil = Date.now() + QUIET_AFTER_SYNC_MS;
+			this.ownWrites = local.own;
+			const edited = this.changeWaiting || this.heldChanges.some((change) => !local.own.includes(change));
+			this.heldChanges = [];
+			this.changeWaiting = false;
+			if (edited) this.armChangeTimer();
 		}
 	}
 
@@ -188,20 +229,21 @@ export default class VaultSyncPlugin extends Plugin {
 			confirmText: "Reset",
 		});
 		if (!ok) return;
-		await this.app.vault.adapter.remove(this.statePath()).catch(() => undefined);
+		for (const path of [this.statePath(), `${this.statePath()}.tmp`]) await this.app.vault.adapter.remove(path).catch(() => undefined);
 		this.setStatus("Sync history reset; the next sync merges both sides.");
 		new Notice("Sync history reset.");
 	}
 
 	async testConnection(): Promise<void> {
-		const problem = validateBackend(this.settings);
+		const settings = structuredClone(this.settings);
+		const problem = validateBackend(settings);
 		if (problem) {
 			new Notice(problem);
 			return;
 		}
 		const notice = new Notice("Testing connection…", 0);
 		try {
-			const backend = createBackend(this.settings, obsidianHttp, parseXml, this.deviceLabel());
+			const backend = createBackend(settings, obsidianHttp, parseXml, this.deviceLabel());
 			new Notice(`✓ ${await backend.test()}`, 8000);
 		} catch (e) {
 			new Notice(`Connection failed: ${errorMessage(e)}`, 15_000);
@@ -210,15 +252,32 @@ export default class VaultSyncPlugin extends Plugin {
 		}
 	}
 
-	private onVaultChange(file: TAbstractFile): void {
+	private onVaultChange(kind: VaultChange["kind"], file: TAbstractFile): void {
+		if (this.settings.syncOnChangeDelaySeconds <= 0 || file.path.startsWith(this.pluginDir() + "/")) return;
+		const change: VaultChange = { kind, path: file.path, folder: file instanceof TFolder, mtime: file instanceof TFile ? file.stat.mtime : undefined };
+		// During a sync it is not yet known which events it causes itself; they are sorted out when it ends.
+		if (this.running) this.heldChanges.push(change);
+		else if (!(Date.now() < this.quietUntil && this.ownWrites?.includes(change))) this.armChangeTimer();
+	}
+
+	/** Syncs once the vault has been quiet for the configured delay, or after the sync running or the settings close. */
+	private armChangeTimer(): void {
 		const delay = this.settings.syncOnChangeDelaySeconds;
-		if (delay <= 0 || this.running || Date.now() < this.quietUntil) return;
-		if (file.path.startsWith(this.pluginDir() + "/")) return;
+		if (delay <= 0 || this.unloaded) return;
 		if (this.changeTimer !== null) window.clearTimeout(this.changeTimer);
 		this.changeTimer = window.setTimeout(() => {
 			this.changeTimer = null;
-			void this.sync({ manual: false });
+			if (this.running || this.settingsOpen) this.changeWaiting = true;
+			else void this.sync({ manual: false });
 		}, Math.min(delay * 1000, MAX_TIMER_MS));
+	}
+
+	/** Called by the settings tab as it opens and closes. */
+	setSettingsOpen(open: boolean): void {
+		this.settingsOpen = open;
+		if (open || !this.changeWaiting) return;
+		this.changeWaiting = false;
+		this.armChangeTimer();
 	}
 
 	private report(result: SyncResult, manual: boolean): void {
@@ -265,15 +324,20 @@ export default class VaultSyncPlugin extends Plugin {
 	}
 
 	private async loadState(): Promise<SyncState | null> {
+		const { adapter } = this.app.vault;
 		const path = this.statePath();
-		if (!(await this.app.vault.adapter.exists(path))) return null;
-		try {
-			const state = JSON.parse(await this.app.vault.adapter.read(path)) as SyncState;
-			return state && typeof state.remote === "string" && state.files ? state : null;
-		} catch (e) {
-			console.warn("Personal Vault Sync: unreadable sync history, starting fresh", e);
-			return null;
+		// A left-over .tmp is newer than the main file: saveState stopped after writing it, before or after
+		// removing the old one. If it was cut off while being written, it does not parse and the main file is used.
+		for (const candidate of [`${path}.tmp`, path]) {
+			if (!(await adapter.exists(candidate))) continue;
+			try {
+				const state = JSON.parse(await adapter.read(candidate)) as SyncState | null;
+				if (state && typeof state.remote === "string" && state.files && typeof state.files === "object") return state;
+			} catch (e) {
+				console.warn(`Personal Vault Sync: unreadable sync history in ${candidate}`, e);
+			}
 		}
+		return null;
 	}
 
 	private async saveState(state: SyncState): Promise<void> {
@@ -282,6 +346,8 @@ export default class VaultSyncPlugin extends Plugin {
 		const tmp = `${path}.tmp`;
 		const { adapter } = this.app.vault;
 		await adapter.write(tmp, JSON.stringify(state));
+		// adapter.rename does not replace an existing file. Between these two steps only the .tmp holds the
+		// history, which loadState reads first.
 		if (await adapter.exists(path)) await adapter.remove(path);
 		await adapter.rename(tmp, path);
 	}
@@ -347,14 +413,21 @@ export default class VaultSyncPlugin extends Plugin {
 			warning: setupWarnings(config).length > 0,
 		});
 		if (!ok) return;
+		const history = await this.loadState();
 		this.settings = next;
 		await this.saveSettings();
+		this.settingTab?.refresh();
 		const missing = validateBackend(next);
 		if (missing) {
 			new Notice(`Sync settings imported. Fill in the rest in Settings → Personal Vault Sync: ${missing}`);
 			return;
 		}
-		new Notice("Sync settings imported. Testing the connection…");
+		const switched = history !== null && history.remote !== remoteIdentity(next);
+		new Notice(
+			switched
+				? "Sync settings imported. They point at different storage, so automatic syncs wait until you use Sync now once. Testing the connection…"
+				: "Sync settings imported. Testing the connection…",
+		);
 		await this.testConnection();
 	}
 

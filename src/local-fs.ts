@@ -1,5 +1,6 @@
 import { App, normalizePath, TFile, TFolder } from "obsidian";
 import type { LocalEntry, LocalFs } from "./engine";
+import { OwnWrites } from "./own-writes";
 import { ancestorDirs, normalizeKey, parentDir, removeEmptyDirs } from "./util";
 
 export interface VaultFsOptions {
@@ -18,6 +19,8 @@ export class VaultFs implements LocalFs {
 	private paths = new Map<string, string>();
 	/** Folder creations in flight, so parallel downloads into one new folder do not race. */
 	private creating = new Map<string, Promise<void>>();
+	/** What this sync changed, so the plugin can tell the vault events it causes from the user's edits. */
+	readonly own = new OwnWrites();
 
 	constructor(
 		private readonly app: App,
@@ -57,7 +60,9 @@ export class VaultFs implements LocalFs {
 			for (const dir of ancestorDirs(path)) await this.ensureFolder(dir);
 			await vault.adapter.writeBinary(path, data);
 			const st = await vault.adapter.stat(path);
-			return { mtime: st?.mtime ?? Date.now(), size: st?.size ?? data.byteLength };
+			const written = { mtime: st?.mtime ?? Date.now(), size: st?.size ?? data.byteLength };
+			this.own.wrote(path, written.mtime);
+			return written;
 		}
 		let file = vault.getAbstractFileByPath(path);
 		if (file instanceof TFile) {
@@ -69,6 +74,7 @@ export class VaultFs implements LocalFs {
 			this.paths.set(key, path);
 		}
 		const stat = (file as TFile).stat;
+		this.own.wrote(path, stat.mtime);
 		return { mtime: stat.mtime, size: stat.size };
 	}
 
@@ -77,10 +83,12 @@ export class VaultFs implements LocalFs {
 		const { vault, fileManager } = this.app;
 		if (isHidden(path)) {
 			await vault.adapter.trashLocal(path);
+			this.own.deleted(path);
 			return;
 		}
 		const file = vault.getAbstractFileByPath(path);
 		if (!(file instanceof TFile)) return;
+		this.own.deleted(path);
 		// trashFile (1.6.6+) honours the user's "deleted files" preference; older apps get the system trash.
 		if (typeof fileManager.trashFile === "function") await fileManager.trashFile(file);
 		else await vault.trash(file, true);

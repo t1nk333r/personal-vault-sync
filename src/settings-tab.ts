@@ -5,6 +5,7 @@ import type VaultSyncPlugin from "./main";
 export class VaultSyncSettingTab extends PluginSettingTab {
 	/** Advice for the S3 preset picked last, shown until the tab is closed. */
 	private presetNote = "";
+	private shown = false;
 
 	constructor(
 		app: App,
@@ -15,8 +16,11 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 
 	override display(): void {
 		const { containerEl, plugin } = this;
+		// Handlers look the settings up when they run: an imported setup link replaces the whole object.
 		const s = plugin.settings;
 		containerEl.empty();
+		this.shown = true;
+		plugin.setSettingsOpen(true);
 
 		if (plugin.hasBakedSettings) {
 			containerEl.createEl("p", {
@@ -33,7 +37,7 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 				.addOptions(BACKEND_LABELS)
 				.setValue(s.backend)
 				.onChange(async (v) => {
-					s.backend = v as BackendKind;
+					plugin.settings.backend = v as BackendKind;
 					await plugin.saveSettings();
 					this.display();
 				}),
@@ -63,7 +67,7 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 			.addTextArea((t) => {
 				t.inputEl.rows = 4;
 				t.setValue(s.excludePatterns).onChange(async (v) => {
-					s.excludePatterns = v;
+					plugin.settings.excludePatterns = v;
 					await plugin.saveSettings();
 				});
 			});
@@ -96,19 +100,26 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 	}
 
 	override hide(): void {
+		this.shown = false;
 		this.presetNote = "";
 		this.plugin.onStatusChange = null;
+		this.plugin.setSettingsOpen(false);
+	}
+
+	/** Shows settings that changed outside the tab, such as an imported setup link, if it is open. */
+	refresh(): void {
+		if (this.shown) this.display();
 	}
 
 	private addBackendFields(kind: BackendKind): void {
-		const group = this.plugin.settings[kind] as unknown as Record<string, string | boolean>;
+		const group = () => this.plugin.settings[kind] as unknown as Record<string, string | boolean>;
 		for (const field of BACKEND_FIELDS[kind]) {
 			const setting = new Setting(this.containerEl).setName(field.label);
 			if (field.desc) setting.setDesc(field.desc);
 			if (field.toggle) {
 				setting.addToggle((t) =>
-					t.setValue(group[field.key] as boolean).onChange(async (v) => {
-						group[field.key] = v;
+					t.setValue(group()[field.key] as boolean).onChange(async (v) => {
+						group()[field.key] = v;
 						await this.plugin.saveSettings();
 					}),
 				);
@@ -119,9 +130,9 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 				t.inputEl.autocapitalize = "off";
 				t.inputEl.spellcheck = false;
 				t.setPlaceholder(field.placeholder ?? "")
-					.setValue(group[field.key] as string)
+					.setValue(group()[field.key] as string)
 					.onChange(async (v) => {
-						group[field.key] = v.trim();
+						group()[field.key] = v.trim();
 						await this.plugin.saveSettings();
 					});
 			});
@@ -129,7 +140,6 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 	}
 
 	private addS3Presets(): void {
-		const s3 = this.plugin.settings.s3;
 		const options: Record<string, string> = { "": "Choose…" };
 		for (const [id, preset] of Object.entries(S3_PRESETS)) options[id] = preset.label;
 		const setting = new Setting(this.containerEl)
@@ -139,6 +149,7 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 			d.addOptions(options).onChange(async (id) => {
 				const preset = S3_PRESETS[id];
 				if (!preset) return;
+				const { s3 } = this.plugin.settings;
 				s3.endpoint = preset.endpoint;
 				s3.region = preset.region;
 				s3.pathStyle = preset.pathStyle;

@@ -547,4 +547,18 @@ describe("syncOnce", () => {
 		await a.sync({ onProgress: (done, total) => seen.push(`${done}/${total}`) });
 		assert.deepEqual(seen, ["1/3", "2/3", "3/3"]);
 	});
+
+	it("skips what is left once the plugin stops, and finishes it on the next sync", async () => {
+		const { remote, a, b } = pair();
+		a.vault.set("1.md", "1").set("2.md", "2").set("3.md", "3");
+		let done = 0;
+		const cut = await a.sync({ concurrency: 1, onProgress: (n) => (done = n), stopped: () => done >= 1 });
+		assert.deepEqual([cut.uploaded, cut.errors], [["1.md"], []]);
+		assert.deepEqual(contents(remote), { "1.md": "1" });
+
+		const rest = await a.sync();
+		assert.deepEqual([rest.uploaded, rest.deletedLocal, rest.deletedRemote], [["2.md", "3.md"], [], []]);
+		await b.sync();
+		assert.deepEqual(contents(b.vault), contents(a.vault));
+	});
 });

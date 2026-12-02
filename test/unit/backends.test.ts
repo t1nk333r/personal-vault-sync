@@ -74,6 +74,16 @@ describe("S3 listing", () => {
 		assert.deepEqual([...(await new S3Backend(S3, http, nodeParseXml).list()).keys()], ["a+b%20c.md"]);
 	});
 
+	test("lists a key with a no-break space under the vault's name for it and fetches it by the stored one", async () => {
+		const stored = "Shot at 10.00.00\u202FAM.png";
+		const { http, requests } = server((req) => (req.method === "GET" && !req.url.includes("list-type") ? reply(200, "png") : reply(200, listing(contents(stored)))));
+		const s3 = new S3Backend(S3, http, nodeParseXml);
+		const entries = await s3.list();
+		assert.deepEqual([...entries.keys()], ["Shot at 10.00.00 AM.png"]);
+		await s3.get("Shot at 10.00.00 AM.png", entries.get("Shot at 10.00.00 AM.png")!);
+		assert.match(requests[1].url, /10\.00\.00%E2%80%AFAM\.png$/);
+	});
+
 	test("a truncated response is an error, not a shorter listing", async () => {
 		const body = listing(contents("kept.md") + contents("lost.md")).slice(0, 210);
 		const partial = `<ListBucketResult ${S3_NS}>${PARSER_ERROR}<Name>vault</Name>${contents("kept.md")}</ListBucketResult>`;
