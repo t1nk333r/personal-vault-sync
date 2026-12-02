@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cloneSettings, DEFAULT_SETTINGS, diffSettings, mergeSettings, remoteIdentity, remoteTarget, s3Location, serverUrl, validateBackend } from "../../src/config";
+import { BACKEND_FIELDS, cloneSettings, DEFAULT_SETTINGS, diffSettings, enteredValue, mergeSettings, remoteIdentity, remoteTarget, s3Location, serverUrl, validateBackend } from "../../src/config";
 
 test("mergeSettings layers nested backend fields over the defaults", () => {
 	const baked = { backend: "s3" as const, s3: { endpoint: "https://garage.example.com", region: "garage", bucket: "vault" } };
@@ -30,6 +30,14 @@ test("settings load and copy where structuredClone is missing (iOS before 15.4)"
 	} finally {
 		g.structuredClone = saved;
 	}
+});
+
+test("passwords keep leading and trailing spaces; addresses and tokens lose them", () => {
+	const field = (kind: keyof typeof BACKEND_FIELDS, key: string) => BACKEND_FIELDS[kind].find((f) => f.key === key)!;
+	for (const kind of ["webdav", "couchdb"] as const) assert.equal(enteredValue(field(kind, "password"), " pass word "), " pass word ");
+	assert.equal(enteredValue(field("webdav", "url"), " https://dav.example.com/vault\n"), "https://dav.example.com/vault");
+	assert.equal(enteredValue(field("github", "token"), "github_pat_x\n"), "github_pat_x");
+	assert.equal(enteredValue(field("s3", "secretAccessKey"), " key "), "key");
 });
 
 test("mergeSettings ignores unknown keys and __proto__", () => {

@@ -75,3 +75,13 @@ test("user patterns exclude paths, one per line", () => {
 	assert.ok(include("Public/Private.md"));
 	assert.ok(include("# comment"));
 });
+
+test("Finder's folder icon file stays local; files merely named Icon sync", () => {
+	const include = makePathFilter(base);
+	// macOS writes "Icon\r" into folders with a custom icon; Windows and Android cannot create that name.
+	assert.ok(!include("Icon\r"));
+	assert.ok(!include("Folder/Icon\r"));
+	assert.ok(include("Icon"));
+	assert.ok(include("Folder/Icon.md"));
+	assert.ok(include("Icon\r.md"));
+});

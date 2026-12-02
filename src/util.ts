@@ -169,6 +169,9 @@ function globToRegExp(pattern: string): RegExp {
 	return new RegExp((anchored ? "^" : "^(?:.*/)?") + re + "(?:/.*)?$");
 }
 
+/** Longest file name, in UTF-8 bytes, on Android and Apple file systems (NTFS counts 255 UTF-16 units, never more). */
+const MAX_NAME_BYTES = 255;
+
 /** "Notes/Plan.md" -> "Notes/Plan (conflict 2026-12-01 153012).md" */
 export function conflictPath(path: string, when: Date, attempt = 0): string {
 	const pad = (n: number) => String(n).padStart(2, "0");
@@ -179,8 +182,24 @@ export function conflictPath(path: string, when: Date, attempt = 0): string {
 	const dir = parentDir(path);
 	const name = path.slice(dir ? dir.length + 1 : 0);
 	const dot = name.lastIndexOf(".");
-	const renamed = dot > 0 ? name.slice(0, dot) + suffix + name.slice(dot) : name + suffix;
+	let base = dot > 0 ? name.slice(0, dot) : name;
+	let ext = dot > 0 ? name.slice(dot) : "";
+	// Shorten the name rather than fail to write the copy: ext4 and APFS allow 255 bytes per name.
+	if (utf8(suffix + ext).byteLength >= MAX_NAME_BYTES) [base, ext] = [name, ""];
+	const renamed = fitBytes(base, MAX_NAME_BYTES - utf8(suffix + ext).byteLength) + suffix + ext;
 	return dir ? `${dir}/${renamed}` : renamed;
+}
+
+/** The longest start of `s` that fits in `max` UTF-8 bytes, without splitting a character. */
+function fitBytes(s: string, max: number): string {
+	let out = "";
+	let bytes = 0;
+	for (const c of s) {
+		bytes += utf8(c).byteLength;
+		if (bytes > max) break;
+		out += c;
+	}
+	return out;
 }
 
 /** Run tasks with at most `limit` in flight. */

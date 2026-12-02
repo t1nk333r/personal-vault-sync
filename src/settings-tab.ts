@@ -1,5 +1,5 @@
 import { App, PluginSettingTab, Setting } from "obsidian";
-import { BACKEND_FIELDS, BACKEND_LABELS, BackendKind, clampOption, NumberOption, S3_PRESETS, Settings, SYNC_OPTION_MAX, SyncOptions } from "./config";
+import { BACKEND_FIELDS, BACKEND_LABELS, BackendKind, clampOption, enteredValue, NumberOption, S3_PRESETS, Settings, SYNC_OPTION_MAX, SyncOptions } from "./config";
 import type VaultSyncPlugin from "./main";
 
 export class VaultSyncSettingTab extends PluginSettingTab {
@@ -132,7 +132,7 @@ export class VaultSyncSettingTab extends PluginSettingTab {
 				t.setPlaceholder(field.placeholder ?? "")
 					.setValue(group()[field.key] as string)
 					.onChange(async (v) => {
-						group()[field.key] = v.trim();
+						group()[field.key] = enteredValue(field, v);
 						await this.plugin.saveSettings();
 					});
 			});

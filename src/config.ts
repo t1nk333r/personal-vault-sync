@@ -396,14 +396,21 @@ export interface FieldSpec {
 	desc?: string;
 	placeholder?: string;
 	secret?: boolean;
+	/** Kept as typed instead of trimmed: a password may begin or end with a space. */
+	exact?: boolean;
 	toggle?: boolean;
+}
+
+/** What a typed value is stored as. Addresses, names and tokens lose stray spaces from pasting. */
+export function enteredValue(field: FieldSpec, typed: string): string {
+	return field.exact ? typed : typed.trim();
 }
 
 export const BACKEND_FIELDS: Record<BackendKind, FieldSpec[]> = {
 	webdav: [
 		{ key: "url", label: "Folder URL", env: "WEBDAV_URL", placeholder: "https://cloud.example.com/remote.php/dav/files/me/Vault", desc: "WebDAV folder for the vault; created if missing." },
 		{ key: "username", label: "Username", env: "WEBDAV_USERNAME" },
-		{ key: "password", label: "Password", env: "WEBDAV_PASSWORD", secret: true, desc: "Prefer an app password where the server offers one." },
+		{ key: "password", label: "Password", env: "WEBDAV_PASSWORD", secret: true, exact: true, desc: "Prefer an app password where the server offers one." },
 	],
 	s3: [
 		{ key: "endpoint", label: "Endpoint", env: "S3_ENDPOINT", placeholder: "https://garage.example.com", desc: "Service URL without the bucket name." },
@@ -425,7 +432,7 @@ export const BACKEND_FIELDS: Record<BackendKind, FieldSpec[]> = {
 		{ key: "url", label: "Server URL", env: "COUCHDB_URL", placeholder: "https://couch.example.com" },
 		{ key: "database", label: "Database", env: "COUCHDB_DATABASE", desc: "Created if missing. Not compatible with Self-hosted LiveSync databases." },
 		{ key: "username", label: "Username", env: "COUCHDB_USERNAME" },
-		{ key: "password", label: "Password", env: "COUCHDB_PASSWORD", secret: true },
+		{ key: "password", label: "Password", env: "COUCHDB_PASSWORD", secret: true, exact: true },
 	],
 };
 

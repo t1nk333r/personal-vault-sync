@@ -10,9 +10,11 @@ import {
 	conflictPath,
 	encodePath,
 	encodeSegment,
+	fromUtf8,
 	normalizeKey,
 	removeEmptyDirs,
 	runPool,
+	utf8,
 } from "../../src/util";
 
 test("normalizeKey", () => {
@@ -68,6 +70,23 @@ test("conflictPath", () => {
 	assert.equal(conflictPath("a.b/README", when), "a.b/README (conflict 2026-12-01 153012)");
 	assert.equal(conflictPath(".obsidian/.hotkeys", when), ".obsidian/.hotkeys (conflict 2026-12-01 153012)");
 	assert.equal(conflictPath("x.tar.gz", when), "x.tar (conflict 2026-12-01 153012).gz");
+});
+
+test("conflictPath shortens names that would pass 255 bytes, without splitting a character", () => {
+	const when = new Date(2026, 11, 1, 15, 30, 12);
+	const bytes = (s: string) => utf8(s).byteLength;
+	const name = (p: string) => p.slice(p.lastIndexOf("/") + 1);
+	// 76 CJK characters are 228 bytes: a valid name that the suffix would push past the limit.
+	for (const original of ["Notes/" + "記".repeat(76) + ".md", "😀".repeat(63) + ".md", "a." + "x".repeat(252)]) {
+		for (const attempt of [0, 9]) {
+			const copy = conflictPath(original, when, attempt);
+			assert.ok(bytes(name(copy)) <= 255, `${bytes(name(copy))} bytes`);
+			assert.equal(fromUtf8(utf8(copy)), copy, "no character is cut in half");
+			assert.match(copy, attempt ? / \(conflict 2026-12-01 153012 10\)/ : / \(conflict 2026-12-01 153012\)/);
+		}
+	}
+	assert.equal(conflictPath("記".repeat(76) + ".md", when), "記".repeat(74) + " (conflict 2026-12-01 153012).md");
+	assert.ok(conflictPath("Notes/" + "記".repeat(76) + ".md", when).startsWith("Notes/記"));
 });
 
 test("encodeSegment and encodePath follow RFC 3986", () => {

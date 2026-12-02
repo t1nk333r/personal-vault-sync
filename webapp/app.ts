@@ -6,6 +6,7 @@ import {
 	BACKEND_LABELS,
 	BackendKind,
 	clampOption,
+	enteredValue,
 	mergeSettings,
 	NumberOption,
 	S3_PRESETS,
@@ -81,7 +82,7 @@ function renderBackend(): void {
 				autocapitalize: "off",
 			});
 			input.addEventListener("input", () => {
-				group[field.key] = input.value.trim();
+				group[field.key] = enteredValue(field, input.value);
 				invalidate();
 			});
 			row.append(el("label", { className: "title", htmlFor: id, textContent: field.label }), field.secret ? secretInput(input) : input);
