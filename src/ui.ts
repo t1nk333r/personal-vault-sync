@@ -100,8 +100,9 @@ export class SetupQrModal extends Modal {
 				t.onChange((v) => {
 					// Encrypting is deliberately slow, so the code is redrawn on request rather than per keystroke.
 					passphrase = v;
-					link = "";
+					pending = null;
 					canvas.style.visibility = "hidden";
+					tooLong.hide();
 				});
 			});
 		const canvasWrap = contentEl.createDiv({ cls: "pvs-qr" });
@@ -109,12 +110,28 @@ export class SetupQrModal extends Modal {
 		const canvas = canvasWrap.createEl("canvas");
 		canvas.style.maxWidth = "100%";
 		canvas.style.imageRendering = "pixelated";
-		let link = "";
+		const tooLong = contentEl.createEl("p", {
+			cls: "mod-warning",
+			text: "These settings are too long for a QR code. Use Copy link and open the link on the other device.",
+		});
+		tooLong.hide();
+		// The link for the current passphrase; a new one is started whenever the passphrase changes, and a
+		// link made for an earlier passphrase is never shown or copied.
+		let pending: Promise<string> | null = null;
+		const linkFor = (): Promise<string> => (pending ??= encodeSetupUri(this.config, passphrase || undefined));
 		const render = async () => {
 			try {
-				link = await encodeSetupUri(this.config, passphrase || undefined);
-				drawQr(canvas, link);
-				canvas.style.visibility = "visible";
+				const request = linkFor();
+				const link = await request;
+				if (request !== pending) return;
+				try {
+					drawQr(canvas, link);
+					canvas.style.visibility = "visible";
+					tooLong.hide();
+				} catch {
+					canvas.style.visibility = "hidden";
+					tooLong.show();
+				}
 			} catch (e) {
 				new Notice(`Could not create the code: ${errorMessage(e)}`);
 			}
@@ -122,9 +139,12 @@ export class SetupQrModal extends Modal {
 		new Setting(contentEl)
 			.addButton((b) =>
 				b.setButtonText("Copy link").onClick(async () => {
-					if (!link) await render();
-					await navigator.clipboard.writeText(link);
-					new Notice("Setup link copied");
+					try {
+						await navigator.clipboard.writeText(await linkFor());
+						new Notice("Setup link copied");
+					} catch (e) {
+						new Notice(`Could not copy the link: ${errorMessage(e)}`);
+					}
 				}),
 			)
 			.addButton((b) => b.setButtonText("Show code").setCta().onClick(() => void render()));

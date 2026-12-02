@@ -30,8 +30,30 @@ export function vaultName(): string {
 export interface StarterVault {
 	vault: string;
 	zipPath: string | null;
+	baked: Baked;
+}
+
+export interface Baked {
+	/** Whether the plugin was built with any settings from an env file, such as a server address. */
+	settings: boolean;
 	/** Names of the credentials baked into the plugin, if any. */
 	secrets: string[];
+}
+
+/**
+ * What the current dist/plugin build holds, from dist/build-info.json and the main.js banner. A missing
+ * or unreadable build-info.json counts as baked, since nothing then says otherwise.
+ */
+export function bakedIntoBuild(dist = join(root, "dist")): Baked {
+	const secrets = bakedSecretsIn(readFileSync(join(dist, "plugin", "main.js"), "utf8"));
+	let info: { bakedSettings?: unknown; secrets?: unknown } = {};
+	try {
+		info = JSON.parse(readFileSync(join(dist, "build-info.json"), "utf8")) as typeof info;
+	} catch {
+		return { settings: true, secrets };
+	}
+	const listed = Array.isArray(info.secrets) ? info.secrets.map(String) : [];
+	return { settings: info.bakedSettings !== false || listed.length > 0 || secrets.length > 0, secrets: [...new Set([...secrets, ...listed])] };
 }
 
 /** Writes dist/starter-vault/<name>/ (and <name>.zip) from the current dist/plugin build. */
@@ -55,11 +77,12 @@ export function writeStarterVault(name: string, withZip: boolean): StarterVault 
 		writeFileSync(zipPath, zip(outDir, name));
 		console.log(`Wrote ${relative(root, zipPath)}`);
 	}
-	return { vault, zipPath, secrets: bakedSecretsIn(readFileSync(mainJs, "utf8")) };
+	return { vault, zipPath, baked: bakedIntoBuild() };
 }
 
 function main(): void {
-	const { secrets } = writeStarterVault(vaultName(), !args.includes("--no-zip"));
+	const { baked } = writeStarterVault(vaultName(), !args.includes("--no-zip"));
+	const { secrets } = baked;
 	if (secrets.length) {
 		const bar = "!".repeat(72);
 		console.warn(
@@ -68,8 +91,10 @@ function main(): void {
 				"  do not email it or leave it in shared or cloud storage.\n" +
 				`${bar}\n`,
 		);
+	} else if (baked.settings) {
+		console.log("The plugin has baked settings but no credentials: enter them on the phone, or scan a setup code (dist/setup.html).");
 	} else {
-		console.log("The plugin has no baked credentials: set it up on the phone by scanning a setup code (dist/setup.html).");
+		console.log("The plugin has no baked settings: set it up on the phone by scanning a setup code (dist/setup.html).");
 	}
 }
 

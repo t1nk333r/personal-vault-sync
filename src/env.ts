@@ -5,15 +5,21 @@ import {
 	BACKEND_FIELDS,
 	BACKEND_LABELS,
 	BackendKind,
+	clampOption,
 	DEFAULT_SETTINGS,
 	DeepPartial,
+	NumberOption,
 	Settings,
 	SYNC_OPTION_ENV,
 	SyncOptions,
 } from "./config";
 
-/** dotenv-style parsing: `KEY=value`, `export KEY=…`, # comments, '…' literal, "…" with \n \" \\ escapes. */
-export function parseDotEnv(text: string): Record<string, string> {
+/**
+ * dotenv-style parsing: `KEY=value`, `export KEY=…`, # comments, '…' literal, "…" with \n \r \t \" \\
+ * escapes (other backslashes are kept). A quote that is never closed ends at the end of its line and is
+ * reported in `problems`, so a forgotten quote cannot swallow the variables after it.
+ */
+export function parseDotEnv(text: string, problems: string[] = []): Record<string, string> {
 	const out: Record<string, string> = {};
 	const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
 	for (let i = 0; i < lines.length; i++) {
@@ -23,13 +29,20 @@ export function parseDotEnv(text: string): Record<string, string> {
 		if (value.startsWith('"')) {
 			// Double-quoted values may continue over several lines.
 			let raw = value.slice(1);
-			while (!/(^|[^\\])(\\\\)*"/.test(raw) && i + 1 < lines.length) raw += "\n" + lines[++i];
-			const end = closingQuote(raw);
-			value = raw
-				.slice(0, end < 0 ? raw.length : end)
-				.replace(/\\(.)/g, (_, c: string) => (c === "n" ? "\n" : c === "r" ? "\r" : c === "t" ? "\t" : c));
+			let last = i;
+			while (closingQuote(raw) < 0 && last + 1 < lines.length) raw += "\n" + lines[++last];
+			let end = closingQuote(raw);
+			if (end < 0) {
+				problems.push(`${m[1]} has an opening " but no closing one`);
+				raw = value.slice(1);
+				end = raw.length;
+			} else {
+				i = last;
+			}
+			value = raw.slice(0, end).replace(/\\(.)/g, (escape, c: string) => ESCAPES[c] ?? escape);
 		} else if (value.startsWith("'")) {
 			const end = value.indexOf("'", 1);
+			if (end < 0) problems.push(`${m[1]} has an opening ' but no closing one`);
 			value = value.slice(1, end < 0 ? value.length : end);
 		} else {
 			value = value.replace(/\s+#.*$/, "").trim();
@@ -38,6 +51,8 @@ export function parseDotEnv(text: string): Record<string, string> {
 	}
 	return out;
 }
+
+const ESCAPES: Record<string, string> = { n: "\n", r: "\r", t: "\t", '"': '"', "\\": "\\" };
 
 function closingQuote(s: string): number {
 	for (let i = 0; i < s.length; i++) {
@@ -94,9 +109,12 @@ export function settingsFromEnv(env: Record<string, string>): EnvSettings {
 			if (b === null) warnings.push(`${name}=${raw} is not true/false`);
 			else settings[key] = b;
 		} else if (typeof def === "number") {
-			const n = Number(raw);
-			if (!Number.isFinite(n) || n < 0) warnings.push(`${name}=${raw} is not a number`);
-			else settings[key] = n;
+			const n = clampOption(key as NumberOption, raw.trim() === "" ? NaN : Number(raw));
+			if (n === null) warnings.push(`${name}=${raw} is not a number`);
+			else {
+				if (n !== Number(raw)) warnings.push(`${name}=${raw} is more than ${n}; using ${n}`);
+				settings[key] = n;
+			}
 		} else {
 			settings[key] = raw;
 		}

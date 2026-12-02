@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { makePathFilter } from "../../src/filter";
+import { excludeWarning, makePathFilter } from "../../src/filter";
 
 const base = { configDir: ".obsidian", syncConfigDir: false, excludePatterns: "", pluginId: "personal-vault-sync" };
 
@@ -74,4 +74,20 @@ test("user patterns exclude paths, one per line", () => {
 	assert.ok(include(".obsidian/app.json"));
 	assert.ok(include("Public/Private.md"));
 	assert.ok(include("# comment"));
+});
+
+test("Finder's folder icon file stays local; files merely named Icon sync", () => {
+	const include = makePathFilter(base);
+	// macOS writes "Icon\r" into folders with a custom icon; Windows and Android cannot create that name.
+	assert.ok(!include("Icon\r"));
+	assert.ok(!include("Folder/Icon\r"));
+	assert.ok(include("Icon"));
+	assert.ok(include("Folder/Icon.md"));
+	assert.ok(include("Icon\r.md"));
+});
+
+test("exclude lines that mean something else in .gitignore get a warning", () => {
+	assert.equal(excludeWarning("Private/\n*.mp4\n[Dd]rafts/\n# a comment"), "");
+	const warning = excludeWarning("*.pdf\r\n!keep.pdf\nWork\\Private");
+	assert.match(warning, /Check: !keep\.pdf, Work\\Private$/);
 });

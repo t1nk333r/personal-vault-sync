@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { after, before, describe, it } from "node:test";
 import { createBackend, type Backend } from "../../src/backends";
+import { EPOCH_KEY } from "../../src/engine";
 import { mergeSettings, type Settings } from "../../src/config";
 import { Device } from "../helpers/fakes";
 import { nodeHttp, nodeParseXml } from "../helpers/node-http";
@@ -18,6 +19,8 @@ const TRICKY = [
 	"Names/Spaces and #hash & 100% + plus's (1).md",
 	"Names/Ünïcödé café 日本語.md",
 	"Names/[brackets] {braces} ~tilde=equals,comma;semi@at.md",
+	// Sorts after "\ufff0" by UTF-8 bytes: CouchDB's _all_docs range once missed it.
+	"🗂️ Archive/x.md",
 ];
 
 function backendFor(settings: Settings, label: string): Backend {
@@ -38,7 +41,7 @@ function vaultDigest(device: Device): Record<string, string> {
 
 /** What a third device would download right now. */
 async function remoteDigest(backend: Backend): Promise<Record<string, string>> {
-	const entries = [...(await backend.list())].sort(([a], [b]) => (a < b ? -1 : 1));
+	const entries = [...(await backend.list())].filter(([key]) => key !== EPOCH_KEY).sort(([a], [b]) => (a < b ? -1 : 1));
 	const out: Record<string, string> = {};
 	for (const [key, entry] of entries) out[key] = sha(await backend.get(key, entry));
 	return out;

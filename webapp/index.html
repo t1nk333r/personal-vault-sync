@@ -88,6 +88,7 @@
 					<button type="button" id="show-passphrase">Show</button>
 				</div>
 				<p class="hint">Without one, anyone who sees or photographs the code gets your credentials. With one, you type it on the phone after scanning.</p>
+				<p class="hint warn" id="no-passphrase" hidden>This page was not opened over https:// or from a file, so the browser cannot encrypt here and the code will hold your credentials in readable form. To use a passphrase, open setup.html from disk or over https://.</p>
 			</div>
 		</section>
 
@@ -98,6 +99,7 @@
 		<h2>Scan with the phone</h2>
 		<p class="warn" id="problem" hidden></p>
 		<div id="qr-wrap"><canvas id="qr" aria-label="Setup QR code"></canvas></div>
+		<p class="warn" id="qr-too-long" hidden>These settings are too long for a QR code. Copy the link below to the phone (for example in a note or message to yourself) and open it there, or shorten the exclude list.</p>
 		<ul id="summary"></ul>
 		<label class="title" for="link">Setup link</label>
 		<textarea id="link" rows="3" readonly></textarea>

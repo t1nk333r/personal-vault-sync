@@ -20,6 +20,8 @@ export interface Backend {
 	put(key: string, data: ArrayBuffer, prev?: RemoteEntry): Promise<string>;
 	delete(key: string, prev: RemoteEntry): Promise<void>;
 	flush?(): Promise<void>;
+	/** For a batching backend: commit after this many file actions instead of once at the end. */
+	readonly commitEvery?: number;
 	/** The rev this backend would give these bytes, when revs are content hashes (lets sync skip downloads). */
 	revFor?(data: ArrayBuffer): Promise<string>;
 	/** Check connectivity and permissions; resolves to a short human-readable description. */

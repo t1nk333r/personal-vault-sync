@@ -1,9 +1,14 @@
-import type { CouchDbConfig } from "../config";
-import { basicAuth, expectStatus, HttpClient, HttpError, HttpResponse, responseJson } from "../http";
+import { serverUrl, type CouchDbConfig } from "../config";
+import { basicAuth, changedDuringSync, expectStatus, HttpClient, HttpResponse, responseJson } from "../http";
 import { normalizeKey } from "../util";
 import type { Backend, RemoteEntry } from "./types";
 
 const ID_PREFIX = "f:";
+/**
+ * _all_docs sorts ids by raw UTF-8 bytes, so a sentinel like "f:\ufff0" sorts before ids that start
+ * with an emoji ("f:🗂️ …"). The byte after ':' is ';', so [ "f:", "f;" ) is exactly the "f:" ids.
+ */
+const ID_END = "f;";
 const PAGE = 1000;
 
 /**
@@ -19,7 +24,7 @@ export class CouchDbBackend implements Backend {
 		private readonly cfg: CouchDbConfig,
 		private readonly http: HttpClient,
 	) {
-		this.db = `${cfg.url.replace(/\/+$/, "")}/${encodeURIComponent(cfg.database)}`;
+		this.db = `${serverUrl(cfg.url).href.replace(/\/+$/, "")}/${encodeURIComponent(cfg.database)}`;
 		this.auth = basicAuth(cfg.username, cfg.password);
 	}
 
@@ -30,7 +35,7 @@ export class CouchDbBackend implements Backend {
 			const query =
 				`include_docs=true&limit=${PAGE + 1}` +
 				`&startkey=${encodeURIComponent(JSON.stringify(startkey))}` +
-				`&endkey=${encodeURIComponent(JSON.stringify(ID_PREFIX + "\ufff0"))}`;
+				`&endkey=${encodeURIComponent(JSON.stringify(ID_END))}&inclusive_end=false`;
 			const res = await this.call("GET", `/_all_docs?${query}`);
 			if (res.status === 404) {
 				await this.createDatabase();
@@ -64,13 +69,13 @@ export class CouchDbBackend implements Backend {
 		const res = await this.call("PUT", `${this.docPath(prev?.raw ?? key)}/data${rev}`, data, {
 			"Content-Type": "application/octet-stream",
 		});
-		if (res.status === 409) throw new HttpError(409, `${key} changed on the server during sync; it will retry next sync`);
+		if (res.status === 409) throw changedDuringSync(key, 409);
 		return responseJson(expectStatus(res, [201, 202], `Uploading ${key}`)).rev;
 	}
 
 	async delete(key: string, prev: RemoteEntry): Promise<void> {
 		const res = await this.call("DELETE", `${this.docPath(prev.raw ?? key)}?rev=${encodeURIComponent(prev.rev)}`);
-		if (res.status === 409) throw new HttpError(409, `${key} changed on the server during sync; it will retry next sync`);
+		if (res.status === 409) throw changedDuringSync(key, 409);
 		expectStatus(res, [200, 202, 404], `Deleting ${key}`);
 	}
 

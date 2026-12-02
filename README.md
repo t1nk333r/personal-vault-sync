@@ -20,27 +20,47 @@ It is meant for personal use, and there are two ways to use it:
   side from a change on both. The snapshot is `sync-state.json` in the plugin's folder, one per device.
 - **Conflicts keep both versions.** If a note changed on two devices, the device that notices keeps
   its own version under the original name. The other version is saved next to it as
-  `Name (conflict 2026-12-01 153012).md`, and the copy syncs everywhere like any other file.
+  `Name (conflict 2026-12-01 153012).md`, and the copy syncs everywhere like any other file. A name
+  that would pass the file systems' 255-byte limit is shortened to fit.
 - **Safety stops.** A sync stops and changes nothing in three cases: the remote is suddenly empty,
   this vault is suddenly empty, or the sync would delete more files than the safety limit (25 by
-  default). Typical causes are a wrong bucket, a wiped server or a half-copied vault. The notice says
-  what to do. If it really was intended, run **Force sync**. To start over against a new or emptied
-  remote, run **Reset sync history**.
+  default). A side that holds only settings files counts as empty. Typical causes are a wrong bucket,
+  a wiped server or a half-copied vault. The notice says what to do. If it really was intended, run
+  **Force sync**. To upload this vault into a new or emptied remote, run **Reset sync history** on one
+  device. The others notice that the remote was replaced and merge with it, keeping both versions of
+  notes that differ, instead of applying their old history to it. The marker that tells them is
+  `.personal-vault-sync/epoch.json` on the remote. Reset is refused while a sync is running.
+- **Interrupted syncs pick up where they stopped.** Progress is saved every 10 seconds, so a sync cut
+  short (the app closed, the phone went to sleep) does not redo the files it already transferred.
+  Files are held in memory while they move, so at most 16 MB is in flight at once and a larger file
+  moves on its own; attachments do not exhaust a phone's memory.
+- **Edits made during a sync are kept.** A note you change on this device while a sync is running is
+  left for the next sync instead of being overwritten or deleted.
 - **A new device merges, it never deletes.** With no sync history, files that exist on only one side
   are copied to the other. Files that are identical on both sides are left alone. Files that differ
   become conflict copies.
 - **What never syncs:**
   - the plugin's own folder, which holds the credentials, its `data.json` and the sync history;
   - hidden files and folders;
-  - `.trash/`, `.git/`, `node_modules/`, `.DS_Store`, `Thumbs.db`, `desktop.ini`.
+  - `.trash/`, `.git/`, `node_modules/`, `.DS_Store`, `Thumbs.db`, `desktop.ini`, and the `Icon`
+    file Finder adds for a custom folder icon;
+  - a remote file with a folder named `.` or `..` in its path, which could otherwise be written outside
+    the vault. It is listed in the notice as skipped.
 
-  The config folder (`.obsidian`) is skipped too, unless you turn on **Sync settings folder**. Even
-  then, `workspace.json`, `workspace-mobile.json` and `cache/` stay per device.
+  The config folder (`.obsidian`) is skipped too, unless you turn on **Settings, themes and plugins**
+  under What to sync. Even then, `workspace.json`, `workspace-mobile.json` and `cache/` stay per
+  device. A device that has not synced its settings before takes the ones the other devices already
+  use, and keeps its own versions as conflict copies, so a new phone's defaults do not turn off your
+  plugins and theme elsewhere.
 - **When it syncs:**
   - automatically: shortly after Obsidian starts, every 5 minutes, and when the app comes back to
     the foreground on a phone;
   - optionally: a few seconds after you stop typing;
   - manually: from the ribbon icon, the status bar (desktop), or the **Sync now** command.
+
+  Automatic syncs wait while the plugin's settings tab is open. After the storage settings change,
+  they also wait until you run **Sync now** once, so a typo in a bucket name does not start a sync with
+  the wrong place.
 
 Commands: **Sync now**, **Force sync (skip safety checks)**, **Reset sync history**, **Show setup code
 for another device**, **Import setup link**.
@@ -146,10 +166,16 @@ If you installed a release, or would rather not copy a file with credentials aro
    from your build. It is a single file and makes no network requests, wherever it is served from:
    nothing you type leaves the browser.
    Fill in the connection, add a **passphrase**, and it shows a QR code and an
-   `obsidian://personal-vault-sync?…` link.
+   `obsidian://personal-vault-sync?…` link. The passphrase needs the page opened over `https://` or
+   from a file: on a plain `http://` page the browser offers no encryption, and the page says so.
 3. Scan the code with the phone's camera and open the link in Obsidian. Enter the passphrase and
-   confirm the settings it shows you. If the camera will not open the link, copy it and use
-   **Import setup link** instead.
+   confirm the settings it shows you, including where the vault will be sent. If the camera will not
+   open the link, copy it and use **Import setup link** instead. When the settings are too long for a
+   QR code (usually a long exclude list), the page offers only the link: send it to the phone, for
+   example in a note or a message to yourself.
+
+Encrypted links from the current configurator need plugin 0.1.1 or later. If a phone says the
+passphrase is wrong although it is right, update the plugin in BRAT first.
 
 A device that is already set up can make a code for the next one: Settings → Personal Vault Sync →
 **Show setup code**. A code without a passphrase contains your credentials in readable form. With a
@@ -176,8 +202,10 @@ npm run publish-site -- --bucket vault-setup --env site.env
 ```
 
 The page is then at, for example, `https://vault-setup.web.example.com/` (the bucket name followed by
-`root_domain` from `[s3_web]` in `garage.toml`). It uploads two files: `index.html` (the setup page)
-and `Vault.zip` (the starter vault). When the page is served from a website, it links to the zip.
+`root_domain` from `[s3_web]` in `garage.toml`). Garage serves websites over plain HTTP, so put a
+reverse proxy with HTTPS in front: without it, the page cannot add a passphrase. It uploads two
+files: `index.html` (the setup page) and `Vault.zip` (the starter vault). When the page is served
+from a website, it links to the zip.
 
 Anyone who can reach the website can download these files. That is why `publish-site` refuses to
 upload a plugin built with credentials, and why it is worth a separate key. Do not give the phones'
@@ -188,7 +216,8 @@ download. `site.env` is git-ignored like `.env`.
 
 Every setting can be changed in the plugin's settings tab, which has Test connection and service
 presets. They can also be baked in through `.env`. Settings changed on a device are stored in that
-device's `data.json` and win over baked ones.
+device's `data.json` and win over baked ones. WebDAV and CouchDB passwords are kept exactly as typed,
+spaces included; other fields are trimmed.
 
 | `.env` variable                                         | Default               | Meaning                                                              |
 | ------------------------------------------------------- | --------------------- | -------------------------------------------------------------------- |
@@ -196,7 +225,7 @@ device's `data.json` and win over baked ones.
 | `S3_ENDPOINT`                                           |                       | Service URL without the bucket                                       |
 | `S3_REGION`                                             | `us-east-1`           | Garage: `s3_region` from `garage.toml`                               |
 | `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` |                       |                                                                      |
-| `S3_PREFIX`                                             | (none)                | Folder in the bucket, so one bucket can hold several vaults          |
+| `S3_PREFIX`                                             | (none)                | Folder in the bucket, so one bucket can hold several vaults (no `.` or `..` folders) |
 | `S3_PATH_STYLE`                                         | `true`                | `endpoint/bucket/key`; needed by Garage, MinIO, most self-hosted     |
 | `WEBDAV_URL`, `WEBDAV_USERNAME`, `WEBDAV_PASSWORD`      |                       | Folder URL for the vault; created if missing                         |
 | `GITHUB_TOKEN`, `GITHUB_OWNER`, `GITHUB_REPO`           |                       | See the GitHub notes below                                           |
@@ -217,7 +246,8 @@ device's `data.json` and win over baked ones.
 
 ### Excluding files
 
-Patterns follow `.gitignore` rules, applied to paths inside the vault:
+Patterns work like `.gitignore` lines, applied to paths inside the vault. Lines starting with `#`
+are comments.
 
 | Pattern          | Leaves out                                                        |
 | ---------------- | ----------------------------------------------------------------- |
@@ -227,6 +257,11 @@ Patterns follow `.gitignore` rules, applied to paths inside the vault:
 | `Archive/*.pdf`  | PDFs directly in the top-level `Archive` (an inner `/` anchors)   |
 | `**/drafts/*.md` | notes directly in any folder named `drafts`, including top level  |
 | `Inbox/**`       | everything under the top-level `Inbox`                            |
+| `[Pp]rivate/`    | every folder named `Private` or `private`                         |
+
+Two `.gitignore` features work differently, and the settings tab and setup page point out lines that
+use them: a line starting with `!` does not bring files back (it leaves out a file named `!...`), and a
+backslash separates folders like `/` instead of escaping the next character.
 
 Excluding a path only stops syncing it from now on. Copies already on other devices or on the remote
 are left as they are.
@@ -235,16 +270,28 @@ are left as they are.
 
 - **S3:** works with any S3-compatible service; the settings tab has presets for Garage, Cloudflare
   R2, Backblaze B2, Amazon S3 and MinIO. Give the key access to the one bucket only. Phone clocks that
-  drift are corrected automatically.
+  drift are corrected automatically, on Garage as well as AWS.
+  - Writes and deletes are conditional: if another device changed the file in between, this sync
+    leaves it for the next one instead of overwriting it. AWS, MinIO and R2 enforce this on the
+    server. Garage does not enforce them, so the plugin checks a file's version right before replacing
+    or deleting it. A small window remains: two devices writing the same file at the same moment, or
+    creating the same new file, can both succeed, and the later write wins without a conflict copy.
+  - A web page where the S3 API should be (for example Garage's website endpoint) is refused with a
+    clear error, instead of looking like an empty bucket.
 - **WebDAV:** use the URL of the vault's folder, for example
   `https://cloud.example.com/remote.php/dav/files/me/Vault` on Nextcloud. Missing folders are created.
-  Use an app password where the server offers one.
+  Use an app password where the server offers one. A reverse proxy that serves the folder under
+  another path works too.
 - **GitHub:**
   - Use a **private** repository that already exists; it may be empty.
   - Use a fine-grained token limited to that repository, with Contents: read and write.
-  - Each sync becomes one commit, `Obsidian: vault sync (N updated, M deleted)`, so you get full
-    history.
-  - GitHub's API rate limit can pause syncing on a very large vault; it resumes by itself.
+  - Each sync becomes a commit named `Obsidian <device> (<vault name>): vault sync (N updated, M
+    deleted)`, for example `Obsidian iOS (Notes): vault sync (3 updated, 0 deleted)`, so you get full
+    history. The first sync into an empty repository adds an `initial vault sync` commit before it.
+  - Large syncs are committed every 50 files. GitHub allows about 80 such requests a minute, so a
+    large first upload can hit its rate limit. What was committed is kept, and syncing pauses until
+    GitHub allows more, then resumes by itself.
+  - With a folder in the repository (`GITHUB_PREFIX`), only that folder is read and changed.
   - This backend has not been run against GitHub yet. Its integration test is opt-in, because it
     writes to a real repository (see Development).
 - **CouchDB:** one document per file, with the content as an attachment. The database is created if

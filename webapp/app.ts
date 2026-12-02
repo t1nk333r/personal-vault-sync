@@ -1,28 +1,33 @@
 // The setup page: a form over the shared settings schema that produces a setup link + QR code.
 // Bundled and inlined into dist/setup.html by scripts/build.ts.
 
-import { BACKEND_FIELDS, BACKEND_LABELS, BackendKind, mergeSettings, S3_PRESETS, SYNC_OPTION_KEYS, SyncOptions, validateBackend } from "../src/config";
+import {
+	BACKEND_FIELDS,
+	BACKEND_LABELS,
+	BackendKind,
+	clampOption,
+	enteredValue,
+	mergeSettings,
+	NumberOption,
+	S3_PRESETS,
+	SYNC_OPTION_KEYS,
+	SYNC_OPTION_LABELS,
+	SYNC_OPTION_MAX,
+	validateBackend,
+} from "../src/config";
 import { parseDotEnv, settingsFromEnv, settingsToEnv } from "../src/env";
+import { excludeWarning } from "../src/filter";
 import { drawQr } from "../src/qr";
-import { describeSetup, encodeSetupUri, pickForExport, SetupConfig } from "../src/setup-uri";
+import { describeSetup, encodeSetupUri, pickForExport, sanitize, SetupConfig } from "../src/setup-uri";
 import { errorMessage } from "../src/util";
 
 /** "owner/repo" of the plugin on GitHub, from package.json (scripts/build.ts). */
 declare const __PLUGIN_REPO__: string;
 
-const OPTION_LABELS: Record<keyof SyncOptions, [label: string, hint?: string]> = {
-	intervalMinutes: ["Sync every N minutes", "While Obsidian is open. 0 turns it off."],
-	syncOnStartup: ["Sync when Obsidian starts"],
-	syncOnResume: ["Sync when Obsidian comes back to the foreground"],
-	syncOnChangeDelaySeconds: ["Sync N seconds after edits", "0 turns it off."],
-	syncConfigDir: ["Also sync settings, themes and plugins", "The .obsidian folder, except the workspace layout and caches."],
-	excludePatterns: ["Exclude", "One pattern per line, e.g. Private/ or *.mp4"],
-	maxFileSizeMB: ["Largest file (MB)", "Bigger files are skipped."],
-	deleteSafetyLimit: ["Deletion safety limit", "Stop a sync that would delete more files than this. 0 turns it off."],
-};
-
 const settings = mergeSettings();
 let current: { link: string; env: string } | null = null;
+/** Counts form edits, so a code made from values changed while it was encrypted is never shown. */
+let generation = 0;
 
 function $<T extends HTMLElement>(id: string): T {
 	const node = document.getElementById(id);
@@ -78,7 +83,7 @@ function renderBackend(): void {
 				autocapitalize: "off",
 			});
 			input.addEventListener("input", () => {
-				group[field.key] = input.value.trim();
+				group[field.key] = enteredValue(field, input.value);
 				invalidate();
 			});
 			row.append(el("label", { className: "title", htmlFor: id, textContent: field.label }), field.secret ? secretInput(input) : input);
@@ -91,7 +96,7 @@ function renderBackend(): void {
 
 function renderOptions(): void {
 	const rows = SYNC_OPTION_KEYS.map((key) => {
-		const [label, help] = OPTION_LABELS[key];
+		const [label, help] = SYNC_OPTION_LABELS[key];
 		const id = `option-${key}`;
 		const value = settings[key];
 		const row = el("div", { className: "row" });
@@ -103,20 +108,32 @@ function renderOptions(): void {
 			});
 			row.append(el("label", { className: "check", htmlFor: id }, box, label));
 		} else if (typeof value === "number") {
-			const input = el("input", { type: "number", id, min: "0", value: String(value) });
+			const max = SYNC_OPTION_MAX[key as NumberOption];
+			// Required, so a cleared field stops Make instead of quietly keeping the old value.
+			const input = el("input", { type: "number", id, min: "0", required: true, value: String(value) });
+			if (Number.isFinite(max)) input.max = String(max);
 			input.addEventListener("input", () => {
-				const n = Number(input.value);
-				if (input.value.trim() !== "" && Number.isFinite(n) && n >= 0) (settings[key] as number) = n;
+				const n = input.value.trim() === "" ? null : clampOption(key as NumberOption, Number(input.value));
+				if (n !== null) (settings[key] as number) = n;
+				// The browser refuses negative, fractional and too large numbers itself, but takes 1e999.
+				input.setCustomValidity(n === null && input.value.trim() !== "" ? "Enter a number of 0 or more." : "");
 				invalidate();
+			});
+			// The options start folded away, where the browser could not point at the field.
+			input.addEventListener("invalid", () => {
+				const folded = input.closest("details");
+				if (folded) folded.open = true;
 			});
 			row.append(el("label", { className: "title", htmlFor: id, textContent: label }), input);
 		} else {
 			const area = el("textarea", { id, rows: 3, value, spellcheck: false });
+			const warning = el("p", { className: "hint warn", textContent: excludeWarning(value) });
 			area.addEventListener("input", () => {
 				(settings[key] as string) = area.value;
+				warning.textContent = excludeWarning(area.value);
 				invalidate();
 			});
-			row.append(el("label", { className: "title", htmlFor: id, textContent: label }), area);
+			row.append(el("label", { className: "title", htmlFor: id, textContent: label }), area, warning);
 		}
 		if (help) row.append(hint(help));
 		return row;
@@ -133,6 +150,7 @@ function renderAll(): void {
 
 /** The code on screen no longer matches the form; making it again is explicit because encrypting is slow. */
 function invalidate(): void {
+	generation++;
 	current = null;
 	$("result").hidden = true;
 }
@@ -141,15 +159,22 @@ async function makeCode(): Promise<void> {
 	const button = $<HTMLButtonElement>("make");
 	const passphrase = $<HTMLInputElement>("passphrase").value;
 	const config: SetupConfig = pickForExport(settings);
+	const made = generation;
 	button.disabled = true;
 	button.textContent = passphrase ? "Encrypting…" : "Making…";
 	try {
+		// The plugin runs every link through this; refuse here what it would refuse there.
+		sanitize(JSON.parse(JSON.stringify(config)));
 		const link = await encodeSetupUri(config, passphrase || undefined);
+		if (made !== generation) return;
+		let fits = true;
 		try {
 			drawQr($<HTMLCanvasElement>("qr"), link, 360);
 		} catch {
-			throw new Error("These settings are too long for a QR code; shorten the exclude list or use the link instead.");
+			fits = false;
 		}
+		$("qr-wrap").hidden = !fits;
+		$("qr-too-long").hidden = fits;
 		current = { link, env: settingsToEnv(config) };
 		const problem = validateBackend(settings);
 		$("problem").hidden = !problem;
@@ -168,7 +193,9 @@ async function makeCode(): Promise<void> {
 	}
 }
 
-async function copy(text: string, button: HTMLButtonElement): Promise<void> {
+/** Copies `text`; if the browser refuses, says so and selects `fallback` (if any) for copying by hand. */
+async function copy(text: string, button: HTMLButtonElement, fallback?: HTMLTextAreaElement): Promise<void> {
+	let copied = true;
 	try {
 		await navigator.clipboard.writeText(text);
 	} catch {
@@ -176,12 +203,20 @@ async function copy(text: string, button: HTMLButtonElement): Promise<void> {
 		const area = el("textarea", { value: text });
 		document.body.append(area);
 		area.select();
-		document.execCommand("copy");
+		try {
+			copied = document.execCommand("copy");
+		} catch {
+			copied = false;
+		}
 		area.remove();
 	}
-	const label = button.textContent;
-	button.textContent = "Copied";
-	setTimeout(() => (button.textContent = label), 1500);
+	if (!copied && fallback) {
+		fallback.focus();
+		fallback.select();
+	}
+	const label = (button.dataset.label ??= button.textContent ?? "");
+	button.textContent = copied ? "Copied" : fallback ? "Not copied: it is selected above, copy it from there" : "Not copied: use Download .env";
+	setTimeout(() => (button.textContent = label), copied ? 1500 : 5000);
 }
 
 function setup(): void {
@@ -209,7 +244,10 @@ function setup(): void {
 	envFile.addEventListener("change", async () => {
 		const file = envFile.files?.[0];
 		if (!file) return;
-		const { settings: loaded, warnings } = settingsFromEnv(parseDotEnv(await file.text()));
+		const problems: string[] = [];
+		const parsed = settingsFromEnv(parseDotEnv(await file.text(), problems));
+		const loaded = parsed.settings;
+		const warnings = [...problems, ...parsed.warnings];
 		Object.assign(settings, mergeSettings(settings, loaded));
 		renderAll();
 		const messages = $("env-messages");
@@ -229,7 +267,7 @@ function setup(): void {
 		e.preventDefault();
 		void makeCode();
 	});
-	$("copy-link").addEventListener("click", (e) => current && void copy(current.link, e.target as HTMLButtonElement));
+	$("copy-link").addEventListener("click", (e) => current && void copy(current.link, e.target as HTMLButtonElement, $("link")));
 	$("copy-env").addEventListener("click", (e) => current && void copy(current.env, e.target as HTMLButtonElement));
 	$("download-env").addEventListener("click", () => {
 		if (!current) return;
@@ -256,6 +294,7 @@ function setup(): void {
 	if (!globalThis.crypto?.subtle) {
 		passphrase.disabled = true;
 		passphrase.placeholder = "Needs a secure page (https:// or file://)";
+		$("no-passphrase").hidden = false;
 	}
 	renderAll();
 }

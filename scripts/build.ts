@@ -37,11 +37,16 @@ function bakedSettings(): Baked {
 		console.log("No .env file; building without baked settings (copy .env.example to .env to bake some).");
 		return { settings: {}, secrets: [] };
 	}
-	const { settings, warnings, secrets } = settingsFromEnv(parseDotEnv(readFileSync(envPath, "utf8")));
+	const shown = relative(root, envPath) || envPath;
+	const problems: string[] = [];
+	const env = parseDotEnv(readFileSync(envPath, "utf8"), problems);
+	// A value cut short could leave a credential out of the warning below, so do not build at all.
+	if (problems.length) throw new Error(`${shown}: ${problems.join("; ")}`);
+	const { settings, warnings, secrets } = settingsFromEnv(env);
 	for (const w of warnings) console.warn(`  warning: ${w}`);
 	const problem = validateBackend(mergeSettings(settings));
 	if (problem) console.warn(`  warning: the baked connection is incomplete: ${problem}`);
-	console.log(`Baked settings from ${relative(root, envPath) || envPath}.`);
+	console.log(`Baked settings from ${shown}.`);
 	if (secrets.length) {
 		const bar = "!".repeat(72);
 		console.warn(
