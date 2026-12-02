@@ -167,6 +167,7 @@ export default class VaultSyncPlugin extends Plugin {
 				local,
 				state: history,
 				remoteId,
+				configDir: this.app.vault.configDir,
 				include: makePathFilter({
 					configDir: this.app.vault.configDir,
 					syncConfigDir: settings.syncConfigDir,

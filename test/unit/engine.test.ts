@@ -174,6 +174,43 @@ describe("syncOnce", () => {
 		assert.deepEqual((await a.sync()).downloaded, ["a.md", "b.md"]);
 	});
 
+	it("settings files do not hide that the notes are gone", async () => {
+		const remote = new MemoryRemote();
+		const a = new Device(remote, { configDir: ".obsidian" });
+		a.vault.set("a.md", "A").set("b.md", "B").set(".obsidian/community-plugins.json", "[]");
+		await a.sync();
+		a.vault.files.delete("a.md");
+		a.vault.files.delete("b.md");
+
+		await assert.rejects(a.sync(), /This vault looks empty, but 2 files/);
+		assert.deepEqual(Object.keys(contents(remote)).sort(), [".obsidian/community-plugins.json", "a.md", "b.md"]);
+
+		for (const key of ["a.md", "b.md"]) remote.files.delete(key);
+		a.vault.set("a.md", "A").set("b.md", "B");
+		await assert.rejects(a.sync(), /The remote is empty, but 2 files/);
+	});
+
+	it("a new device takes the settings the others use and keeps its own as a copy", async () => {
+		const remote = new MemoryRemote();
+		const desktop = new Device(remote, { configDir: ".obsidian" });
+		desktop.vault.set(".obsidian/community-plugins.json", '["dataview"]').set("a.md", "A");
+		await desktop.sync();
+
+		const phone = new Device(remote, { configDir: ".obsidian" });
+		phone.vault.set(".obsidian/community-plugins.json", '["personal-vault-sync"]').set("a.md", "phone");
+		const result = await phone.sync();
+
+		const copy = ".obsidian/community-plugins (conflict 2026-12-01 153012).json";
+		assert.deepEqual(result.conflicts.sort(), [".obsidian/community-plugins.json", "a.md"]);
+		assert.equal(phone.vault.text(".obsidian/community-plugins.json"), '["dataview"]');
+		assert.equal(phone.vault.text(copy), '["personal-vault-sync"]');
+		assert.equal(phone.vault.text("a.md"), "phone", "notes still keep this device's version");
+
+		await desktop.sync();
+		assert.equal(desktop.vault.text(".obsidian/community-plugins.json"), '["dataview"]');
+		assert.deepEqual(contents(remote), contents(phone.vault));
+	});
+
 	it("enforces the deletion safety limit unless forced", async () => {
 		const remote = new MemoryRemote();
 		const a = new Device(remote, { deleteSafetyLimit: 3 });

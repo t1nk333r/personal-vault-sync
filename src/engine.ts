@@ -79,6 +79,8 @@ export interface SyncRequest {
 	state: SyncState | null;
 	remoteId: string;
 	include: (path: string) => boolean;
+	/** The vault's settings folder, when its files are synced too. */
+	configDir?: string;
 	maxFileSize: number;
 	/** Abort if more files than this would be deleted; 0 disables. */
 	deleteSafetyLimit: number;
@@ -137,17 +139,22 @@ export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; 
 	listing.delete(EPOCH_KEY);
 	const remoteFiles = filterMap(listing, include);
 
-	if (!req.force && snapshot.size > 0) {
-		if (remoteFiles.size === 0) {
+	// Settings files are always there while this plugin runs, so only notes tell whether a side is empty.
+	const configPrefix = req.configDir ? req.configDir.replace(/\/+$/, "") + "/" : null;
+	const isConfig = (key: string) => configPrefix !== null && key.startsWith(configPrefix);
+	const notes = (keys: Iterable<string>) => [...keys].filter((key) => !isConfig(key)).length;
+	const syncedNotes = notes(snapshot.keys());
+	if (!req.force && syncedNotes > 0) {
+		if (notes(remoteFiles.keys()) === 0) {
 			throw new SyncAbort(
-				`The remote is empty, but ${snapshot.size} files were synced with it before. Nothing was deleted. ` +
+				`The remote is empty, but ${syncedNotes} files were synced with it before. Nothing was deleted. ` +
 					`If the remote was wiped or replaced, use "Reset sync history" to upload this vault again; ` +
 					`your other devices then merge with it, keeping both versions of notes that differ.`,
 			);
 		}
-		if (localFiles.size === 0) {
+		if (notes(localFiles.keys()) === 0) {
 			throw new SyncAbort(
-				`This vault looks empty, but ${snapshot.size} files were synced from it before. Nothing was deleted on the remote. ` +
+				`This vault looks empty, but ${syncedNotes} files were synced from it before. Nothing was deleted on the remote. ` +
 					`Use "Reset sync history" to download everything again.`,
 			);
 		}
@@ -329,6 +336,31 @@ export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; 
 		const remoteData = await backend.get(a.key, remote);
 		const remoteHash = await sha256Hex(remoteData);
 		if (remoteHash === localHash) return void adopt();
+
+		// Settings this device never synced: the version the other devices already use wins, so a new device's
+		// defaults do not turn off their plugins and theme. This device's version becomes the sibling copy.
+		if (!a.snap && isConfig(a.key)) {
+			if (!sameStat(await local.stat(a.key), a.local)) {
+				result.skipped.push({ path: a.key, reason: "changed on this device during sync" });
+				return;
+			}
+			const copy = await freeConflictPath(a.key);
+			const writtenCopy = await local.write(copy, localData);
+			const copyRev = await backend.put(copy, localData);
+			updates.push({
+				key: copy,
+				record: { rev: copyRev, hash: localHash, mtime: writtenCopy.mtime, size: localData.byteLength },
+				staged: batching,
+			});
+			const written = await local.write(a.key, remoteData);
+			updates.push({
+				key: a.key,
+				record: { rev: remote.rev, hash: remoteHash, mtime: written.mtime, size: remoteData.byteLength },
+				staged: false,
+				outcome: "conflicts",
+			});
+			return;
+		}
 
 		// Real conflict: this device's version keeps the name, the remote's version becomes a sibling copy.
 		const copy = await freeConflictPath(a.key);
