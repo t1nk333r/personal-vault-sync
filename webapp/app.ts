@@ -294,6 +294,7 @@ function setup(): void {
 	if (!globalThis.crypto?.subtle) {
 		passphrase.disabled = true;
 		passphrase.placeholder = "Needs a secure page (https:// or file://)";
+		$("no-passphrase").hidden = false;
 	}
 	renderAll();
 }
