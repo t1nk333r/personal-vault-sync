@@ -433,15 +433,16 @@ export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; 
 	// The history as it stands: the snapshot plus every finished change whose remote side is durable.
 	// This is also what a run that stopped right here returns, so saving it loses nothing.
 	const stateNow = (): SyncState => {
-		const files: Record<string, FileRecord> = Object.fromEntries(snapshot);
+		// A Map, then fromEntries: assigning files["__proto__"] would set the object's prototype instead.
+		const files = new Map(snapshot);
 		for (const u of updates) {
 			if (u.staged) continue;
-			if (u.record) files[u.key] = u.record;
-			else delete files[u.key];
+			if (u.record) files.set(u.key, u.record);
+			else files.delete(u.key);
 		}
 		// A batching backend's marker only exists once a commit succeeded.
 		const durable = epochWritten && !committed ? undefined : epoch;
-		return { remote: req.remoteId, files, ...(durable ? { epoch: durable } : {}) };
+		return { remote: req.remoteId, files: Object.fromEntries(files), ...(durable ? { epoch: durable } : {}) };
 	};
 
 	// A phone app is often suspended or killed mid-sync; without these a long first sync would start over.

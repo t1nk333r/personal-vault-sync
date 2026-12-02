@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DEFAULT_SETTINGS, diffSettings, mergeSettings, remoteIdentity, remoteTarget, s3Location, serverUrl, validateBackend } from "../../src/config";
+import { cloneSettings, DEFAULT_SETTINGS, diffSettings, mergeSettings, remoteIdentity, remoteTarget, s3Location, serverUrl, validateBackend } from "../../src/config";
 
 test("mergeSettings layers nested backend fields over the defaults", () => {
 	const baked = { backend: "s3" as const, s3: { endpoint: "https://garage.example.com", region: "garage", bucket: "vault" } };
@@ -14,6 +14,22 @@ test("mergeSettings layers nested backend fields over the defaults", () => {
 	assert.equal(DEFAULT_SETTINGS.s3.bucket, "");
 	s.s3.bucket = "changed";
 	assert.equal(mergeSettings().s3.bucket, "");
+});
+
+test("settings load and copy where structuredClone is missing (iOS before 15.4)", () => {
+	const g = globalThis as { structuredClone?: unknown };
+	const saved = g.structuredClone;
+	delete g.structuredClone;
+	try {
+		const s = mergeSettings({ backend: "webdav", webdav: { url: "https://dav.example.com/vault" } });
+		assert.equal(s.webdav.url, "https://dav.example.com/vault");
+		const copy = cloneSettings(s);
+		copy.webdav.url = "changed";
+		assert.equal(s.webdav.url, "https://dav.example.com/vault");
+		assert.deepEqual(copy, { ...s, webdav: { ...s.webdav, url: "changed" } });
+	} finally {
+		g.structuredClone = saved;
+	}
 });
 
 test("mergeSettings ignores unknown keys and __proto__", () => {

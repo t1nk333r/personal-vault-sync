@@ -101,9 +101,14 @@ export const DEFAULT_SETTINGS: Settings = {
 
 export type DeepPartial<T> = { [K in keyof T]?: T[K] extends object ? DeepPartial<T[K]> : T[K] };
 
+/** A deep copy. Settings are plain JSON data; structuredClone is missing from older mobile WebViews. */
+export function cloneSettings(s: Settings): Settings {
+	return JSON.parse(JSON.stringify(s)) as Settings;
+}
+
 /** Merge layers onto the defaults; later layers win, nested backend objects merge field by field. */
 export function mergeSettings(...layers: (DeepPartial<Settings> | null | undefined)[]): Settings {
-	const out: Settings = structuredClone(DEFAULT_SETTINGS);
+	const out = cloneSettings(DEFAULT_SETTINGS);
 	for (const layer of layers) {
 		if (!layer) continue;
 		for (const [key, value] of Object.entries(layer)) {

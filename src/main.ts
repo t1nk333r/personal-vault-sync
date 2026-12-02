@@ -1,6 +1,6 @@
 import { Notice, Platform, Plugin, TAbstractFile, TFile, TFolder } from "obsidian";
 import { createBackend } from "./backends";
-import { DeepPartial, diffSettings, MAX_TIMER_MS, mergeSettings, remoteIdentity, Settings, targetProblem, validateBackend } from "./config";
+import { cloneSettings, DeepPartial, diffSettings, MAX_TIMER_MS, mergeSettings, remoteIdentity, Settings, targetProblem, validateBackend } from "./config";
 import { SyncAbort, SyncResult, SyncState, syncOnce } from "./engine";
 import { makePathFilter } from "./filter";
 import { VaultFs } from "./local-fs";
@@ -49,7 +49,10 @@ export default class VaultSyncPlugin extends Plugin {
 	private pausedUntil = 0;
 	private lastFinished = 0;
 	private lastStatus = "Not synced yet on this device.";
-	private lastAutoFailed = false;
+	/** The last automatic sync's error; a repeat of it gets no new notice, a different one does. */
+	private lastAutoError: string | null = null;
+	/** Set while the history is being removed, so no sync reads it halfway. */
+	private resetting = false;
 	private intervalId: number | null = null;
 	private changeTimer: number | null = null;
 	private statusBar: HTMLElement | null = null;
@@ -134,13 +137,13 @@ export default class VaultSyncPlugin extends Plugin {
 
 	async sync(opts: SyncOptions): Promise<void> {
 		if (this.unloaded) return;
-		if (this.running) {
+		if (this.running || this.resetting) {
 			if (opts.manual) new Notice("Vault sync is already running.");
 			return;
 		}
 		if (!opts.manual && (Date.now() < this.pausedUntil || this.settingsOpen)) return;
 		// Edits in the settings tab during the sync then apply to the next one, not halfway through this one.
-		const settings = structuredClone(this.settings);
+		const settings = cloneSettings(this.settings);
 		const problem = validateBackend(settings);
 		if (problem) {
 			if (opts.manual) new Notice(`Vault sync is not set up: ${problem}. Open Settings → Personal Vault Sync.`);
@@ -158,8 +161,8 @@ export default class VaultSyncPlugin extends Plugin {
 				// A changed address may be a typo that points at other files; starting to sync with it is a deliberate step.
 				const message = "the storage settings changed since the last sync. Use Sync now to start syncing with the new storage.";
 				this.setStatus(`Not synced: ${message}`);
-				if (!this.lastAutoFailed) new Notice(`Vault sync paused: ${message}`, 15_000);
-				this.lastAutoFailed = true;
+				if (this.lastAutoError !== message) new Notice(`Vault sync paused: ${message}`, 15_000);
+				this.lastAutoError = message;
 				return;
 			}
 			const { result, state } = await syncOnce({
@@ -189,17 +192,18 @@ export default class VaultSyncPlugin extends Plugin {
 			await this.saveState(state);
 			this.pausedUntil = result.waitSeconds === undefined ? 0 : Date.now() + result.waitSeconds * 1000;
 			this.report(result, opts.manual);
-			this.lastAutoFailed = false;
+			this.lastAutoError = null;
 		} catch (e) {
 			if (e instanceof RateLimited) this.pausedUntil = Date.now() + (e.retryAfterSeconds ?? 60) * 1000;
 			const message = errorMessage(e);
 			console.error("Personal Vault Sync:", e);
 			this.setStatus(`Sync failed: ${message}`);
-			// An offline phone would otherwise get the same error every few minutes.
-			if (opts.manual || e instanceof SyncAbort || !this.lastAutoFailed) {
+			// An offline phone would otherwise get the same error every few minutes; a new one, such as
+			// expired credentials once it is back online, is still shown.
+			if (opts.manual || e instanceof SyncAbort || this.lastAutoError !== message) {
 				new Notice(e instanceof SyncAbort ? `Vault sync stopped: ${message}` : `Vault sync failed: ${message}`, 15_000);
 			}
-			if (!opts.manual) this.lastAutoFailed = true;
+			if (!opts.manual) this.lastAutoError = message;
 		} finally {
 			progress?.hide();
 			this.running = false;
@@ -227,19 +231,30 @@ export default class VaultSyncPlugin extends Plugin {
 	}
 
 	async resetState(): Promise<void> {
+		// A running sync saves the history as it goes and when it ends, which would undo the reset.
+		const busy = () => {
+			if (this.running) new Notice("Vault sync is running. Reset the history once it finishes.");
+			return this.running;
+		};
+		if (busy()) return;
 		const ok = await confirmDialog(this.app, {
 			title: "Reset sync history?",
 			body: "The next sync will merge this device and the remote without deleting anything. Files deleted since the last sync may come back, and files edited on both sides become conflict copies.",
 			confirmText: "Reset",
 		});
-		if (!ok) return;
-		for (const path of [this.statePath(), `${this.statePath()}.tmp`]) await this.app.vault.adapter.remove(path).catch(() => undefined);
+		if (!ok || busy()) return;
+		this.resetting = true;
+		try {
+			for (const path of [this.statePath(), `${this.statePath()}.tmp`]) await this.app.vault.adapter.remove(path).catch(() => undefined);
+		} finally {
+			this.resetting = false;
+		}
 		this.setStatus("Sync history reset; the next sync merges both sides.");
 		new Notice("Sync history reset.");
 	}
 
 	async testConnection(): Promise<void> {
-		const settings = structuredClone(this.settings);
+		const settings = cloneSettings(this.settings);
 		const problem = validateBackend(settings);
 		if (problem) {
 			new Notice(problem);

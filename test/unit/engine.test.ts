@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { EPOCH_KEY, SyncAbort, type SyncState } from "../../src/engine";
 import { RateLimited } from "../../src/http";
+import { fromUtf8 } from "../../src/util";
 import { BatchingRemote, CaseInsensitiveRemote, contents, Device, MemoryRemote, type MemoryVault } from "../helpers/fakes";
 
 /** Two devices sharing one remote. */
@@ -679,5 +680,21 @@ describe("syncOnce", () => {
 			assert.ok(!s.epoch || s.marker, "the epoch is recorded only once its marker is committed");
 		}
 		assert.ok(saved.some((s) => s.files.length > 0), "committed files are saved");
+	});
+
+	it("keeps a file named __proto__ in the history", async () => {
+		const { remote, a, b } = pair();
+		a.vault.set("__proto__", "odd name").set("a.md", "a");
+		await a.sync();
+		await b.sync();
+		for (const d of [a, b]) {
+			// Saved as JSON and loaded back, as the plugin does.
+			d.state = JSON.parse(JSON.stringify(d.state));
+			assert.ok(Object.prototype.hasOwnProperty.call(d.state!.files, "__proto__"), "the file is in the history");
+		}
+		remote.calls.length = 0;
+		assert.deepEqual(await b.sync(), { ...nothing, stateReset: false, remoteReplaced: false });
+		assert.deepEqual(remote.calls.filter((c) => c.startsWith("get ")), [], "nothing is downloaded again");
+		assert.equal(fromUtf8(b.vault.files.get("__proto__")!.data), "odd name");
 	});
 });
