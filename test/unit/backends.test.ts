@@ -148,6 +148,29 @@ function file(name: string, etag = `"e-${name}"`): string {
 }
 
 describe("WebDAV listing", () => {
+	test("relative hrefs are read against the folder that was listed, without listing it again", async () => {
+		const dir = (href: string) =>
+			`<d:response><d:href>${href}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop>` +
+			"<d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>";
+		const rel = (href: string) => file("x").replace(`${DAV_ROOT}x`, href);
+		const { http, requests } = server((req) =>
+			req.url.endsWith("/Vault/")
+				? reply(207, multistatus(dir("./") + dir("sub/") + rel("a.md")))
+				: reply(207, multistatus(dir("./") + rel("b.md"))),
+		);
+		const keys = [...(await new WebDavBackend(DAV, http, nodeParseXml).list()).keys()].sort();
+		assert.deepEqual(keys, ["a.md", "sub/b.md"]);
+		assert.equal(requests.length, 2);
+	});
+
+	test("a proxy serving the folder under another path still lists its files", async () => {
+		const { http } = server(() => reply(207, multistatus(
+			file("x").replace(`${DAV_ROOT}x`, "/vault/").replace("<d:resourcetype/>", "<d:resourcetype><d:collection/></d:resourcetype>") +
+			file("x").replace(`${DAV_ROOT}x`, "/vault/note.md"),
+		)));
+		assert.deepEqual([...(await new WebDavBackend(DAV, http, nodeParseXml).list()).keys()], ["note.md"]);
+	});
+
 	test("reads a multistatus listing", async () => {
 		const { http } = server(() => reply(207, multistatus(file("a.md") + file("b.md"))));
 		assert.deepEqual([...(await new WebDavBackend(DAV, http, nodeParseXml).list()).keys()], ["a.md", "b.md"]);

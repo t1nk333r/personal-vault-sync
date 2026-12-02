@@ -23,6 +23,8 @@ export class WebDavBackend implements Backend {
 	readonly batching = false;
 	private readonly base: string;
 	private readonly basePath: string;
+	/** The folder's path as the server's hrefs spell it, learned from listing it. */
+	private hrefBase: string | null = null;
 	private readonly auth: Record<string, string>;
 	private readonly createdDirs = new Map<string, Promise<void>>();
 	/** Cleared when the server mishandles If-Match / If-None-Match; writes then rely on expectRev alone. */
@@ -45,12 +47,16 @@ export class WebDavBackend implements Backend {
 			await this.createRoot();
 			return out;
 		}
+		const visited = new Set<string>([""]);
 		let pending = [root];
 		while (pending.length) {
 			const subdirs: string[] = [];
 			for (const items of pending) {
 				for (const item of items) {
-					if (item.isDir) subdirs.push(item.path);
+					if (item.isDir) {
+						if (!visited.has(item.path)) subdirs.push(item.path);
+						visited.add(item.path);
+					}
 					else {
 						const key = normalizeKey(item.path);
 						out.set(key, { rev: item.rev, size: item.size, ...(key !== item.path ? { raw: item.path } : {}) });
@@ -192,8 +198,9 @@ export class WebDavBackend implements Backend {
 	/** Items in a folder (depth 1, excluding the folder itself) or one resource (depth 0); null if missing. */
 	private async propfind(path: string, depth: "0" | "1"): Promise<DavItem[] | null> {
 		const isRootOrDir = depth === "1";
+		const url = isRootOrDir ? this.dirUrl(path) : this.fileUrl(path);
 		const res: HttpResponse = await this.http({
-			url: isRootOrDir ? this.dirUrl(path) : this.fileUrl(path),
+			url,
 			method: "PROPFIND",
 			headers: { ...this.auth, Depth: depth, "Content-Type": "application/xml; charset=utf-8" },
 			body: PROPFIND_BODY,
@@ -202,11 +209,19 @@ export class WebDavBackend implements Backend {
 		const what = `Listing ${path || "/"}`;
 		expectStatus(res, [207], what);
 		const doc = documentRoot(this.parseXml(responseText(res)), "multistatus", what);
+		const responses = descendants(doc, "response");
+		const hrefs = responses.map((response) => childText(response, "href"));
+		if (path === "") {
+			// A proxy may serve the folder under another path; then the folder's own entry is its shortest href.
+			const own = hrefs.flatMap((href) => (href === undefined ? [] : [this.serverPath(href, url)]));
+			const inside = (p: string) => p === this.basePath || p.startsWith(this.basePath + "/");
+			if (own.length && !own.some(inside)) this.hrefBase = own.reduce((a, b) => (b.length < a.length ? b : a));
+		}
 		const items: DavItem[] = [];
-		for (const response of descendants(doc, "response")) {
-			const href = childText(response, "href");
+		for (const [i, response] of responses.entries()) {
+			const href = hrefs[i];
 			if (href === undefined) continue;
-			const rel = this.relativePath(href);
+			const rel = this.relativePath(href, url);
 			if (rel === null || (isRootOrDir && rel === path) || (!isRootOrDir && rel !== path)) continue;
 			const prop = okProp(response);
 			if (!prop) continue;
@@ -224,10 +239,16 @@ export class WebDavBackend implements Backend {
 		return items;
 	}
 
-	private relativePath(href: string): string | null {
-		const path = safeDecode(new URL(href, this.base).pathname).replace(/\/+$/, "");
-		if (path !== this.basePath && !path.startsWith(this.basePath + "/")) return null;
-		return path.slice(this.basePath.length).replace(/^\/+/, "");
+	/** An href's decoded path, resolved against the URL of the request that returned it. */
+	private serverPath(href: string, requestUrl: string): string {
+		return safeDecode(new URL(href, requestUrl).pathname).replace(/\/+$/, "");
+	}
+
+	private relativePath(href: string, requestUrl: string): string | null {
+		const base = this.hrefBase ?? this.basePath;
+		const path = this.serverPath(href, requestUrl);
+		if (path !== base && !path.startsWith(base + "/")) return null;
+		return path.slice(base.length).replace(/^\/+/, "");
 	}
 }
 
