@@ -179,6 +179,9 @@ export default class VaultSyncPlugin extends Plugin {
 				force: opts.force,
 				onProgress: (done, total) => progress?.setMessage(`Syncing vault… ${done}/${total}`),
 				stopped: () => this.unloaded,
+				checkpoint: async (sofar) => {
+					if (!this.unloaded) await this.saveState(sofar);
+				},
 			});
 			// A reloaded plugin may already be syncing; leaving the history alone is safe, as the files
 			// this run did sync are identical on both sides and match without a conflict next time.

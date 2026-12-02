@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { EPOCH_KEY, SyncAbort } from "../../src/engine";
+import { EPOCH_KEY, SyncAbort, type SyncState } from "../../src/engine";
 import { RateLimited } from "../../src/http";
 import { BatchingRemote, CaseInsensitiveRemote, contents, Device, MemoryRemote, type MemoryVault } from "../helpers/fakes";
 
@@ -597,5 +597,87 @@ describe("syncOnce", () => {
 		assert.deepEqual([rest.uploaded, rest.deletedLocal, rest.deletedRemote], [["2.md", "3.md"], [], []]);
 		await b.sync();
 		assert.deepEqual(contents(b.vault), contents(a.vault));
+	});
+
+	it("keeps at most maxBytesInFlight of file content in memory, and runs a larger file alone", async () => {
+		class SlowRemote extends MemoryRemote {
+			readonly overlaps: string[][] = [];
+			private readonly inFlight = new Set<string>();
+			override async get(key: string): Promise<ArrayBuffer> {
+				this.inFlight.add(key);
+				this.overlaps.push([...this.inFlight].sort());
+				await new Promise((resolve) => setTimeout(resolve, 5));
+				this.inFlight.delete(key);
+				return super.get(key);
+			}
+		}
+		const remote = new SlowRemote();
+		const { a, b } = pair(remote);
+		a.vault.set("1.md", "1".repeat(60)).set("2.md", "2".repeat(60)).set("3.md", "3".repeat(60));
+		a.vault.set("big.md", "b".repeat(150)).set("small.md", "s".repeat(10));
+		await a.sync();
+
+		const result = await b.sync({ concurrency: 4, maxBytesInFlight: 100 });
+		assert.deepEqual(result.downloaded, ["1.md", "2.md", "3.md", "big.md", "small.md"]);
+		const size = (key: string) => remote.files.get(key)!.data.byteLength;
+		for (const keys of remote.overlaps) {
+			const bytes = keys.reduce((n, k) => n + size(k), 0);
+			assert.ok(keys.length === 1 || bytes <= 100, `${keys.join(", ")} were in memory together (${bytes} bytes)`);
+		}
+		assert.ok(remote.overlaps.some((keys) => keys.length > 1), "small files still transfer in parallel");
+	});
+
+	it("saves the history during a long sync, so an interrupted one resumes where it stopped", async () => {
+		const { remote, a, b } = pair();
+		a.vault.set("1.md", "1").set("2.md", "2").set("3.md", "3");
+		await a.sync();
+
+		// A minute passes with every file, so each one is due for a checkpoint.
+		let clock = new Date(2026, 11, 1, 15, 0).getTime();
+		const checkpoints: SyncState[] = [];
+		await b.sync({
+			concurrency: 1,
+			now: () => new Date(clock),
+			onProgress: () => (clock += 60_000),
+			checkpoint: async (state) => void checkpoints.push(state),
+		});
+		assert.deepEqual(Object.keys(checkpoints[0]?.files ?? {}), ["1.md"]);
+		assert.deepEqual(checkpoints[0]?.epoch, epochOf(a));
+
+		// The app was killed right after that checkpoint: only 1.md arrived, and only the checkpoint was saved.
+		b.state = checkpoints[0]!;
+		b.vault.files.delete("2.md");
+		b.vault.files.delete("3.md");
+		remote.calls.length = 0;
+		const resumed = await b.sync();
+		assert.deepEqual([resumed.downloaded, resumed.conflicts, resumed.errors], [["2.md", "3.md"], [], []]);
+		assert.ok(!remote.calls.includes("get 1.md"), "1.md is not downloaded again");
+		assert.deepEqual(contents(b.vault), contents(a.vault));
+	});
+
+	it("leaves changes a batching remote has not committed out of the saved history", async () => {
+		const remote = new BatchingRemote(2);
+		const a = new Device(remote);
+		a.vault.set("1.md", "1").set("2.md", "2").set("3.md", "3");
+		let clock = new Date(2026, 11, 1, 15, 0).getTime();
+		const saved: { files: string[]; epoch: boolean; remote: string[]; marker: boolean }[] = [];
+		await a.sync({
+			concurrency: 1,
+			now: () => new Date(clock),
+			onProgress: () => (clock += 60_000),
+			checkpoint: async (state) =>
+				void saved.push({
+					files: Object.keys(state.files).sort(),
+					epoch: state.epoch !== undefined,
+					remote: Object.keys(contents(remote)),
+					marker: remote.files.has(EPOCH_KEY),
+				}),
+		});
+		assert.ok(saved.length > 0, "the sync saved its progress");
+		for (const s of saved) {
+			assert.deepEqual(s.files.filter((f) => !s.remote.includes(f)), [], "only committed files are in the history");
+			assert.ok(!s.epoch || s.marker, "the epoch is recorded only once its marker is committed");
+		}
+		assert.ok(saved.some((s) => s.files.length > 0), "committed files are saved");
 	});
 });

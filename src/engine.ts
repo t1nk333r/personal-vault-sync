@@ -87,11 +87,19 @@ export interface SyncRequest {
 	/** Skip the safety checks (the user confirmed). */
 	force?: boolean;
 	concurrency?: number;
+	/** Files are held in memory whole while they move; more wait while this many bytes are in flight. */
+	maxBytesInFlight?: number;
 	now?: () => Date;
 	onProgress?: (done: number, total: number) => void;
 	/** Asked before each step; once it says true the remaining steps are skipped (the plugin was unloaded). */
 	stopped?: () => boolean;
+	/** Handed the history so far every few seconds of a long sync, to save in case the run is cut short. */
+	checkpoint?: (state: SyncState) => Promise<void>;
 }
+
+/** Default for maxBytesInFlight. A single larger file still runs, alone. */
+const BYTES_IN_FLIGHT = 16 * 1024 * 1024;
+const CHECKPOINT_MS = 10_000;
 
 type LocalStatus = "absent" | "new" | "deleted" | "same" | "changed" | "maybe";
 type RemoteStatus = "absent" | "new" | "deleted" | "same" | "changed";
@@ -213,10 +221,28 @@ export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; 
 		else if (ACTIONS[ls][rs]) pending.push({ ...action, type: ACTIONS[ls][rs]! });
 	}
 
+	// Whole files are held in memory while they move (GitHub uploads hold several copies), so a phone syncing
+	// large attachments in parallel would run out of it. A file that does not fit the budget waits.
+	const budget = req.maxBytesInFlight ?? BYTES_IN_FLIGHT;
+	let inFlight = 0;
+	let waiting: (() => void)[] = [];
+	const withMemory = async <T>(bytes: number, task: () => Promise<T>): Promise<T> => {
+		while (bytes > 0 && inFlight > 0 && inFlight + bytes > budget) await new Promise<void>((resolve) => waiting.push(resolve));
+		inFlight += bytes;
+		try {
+			return await task();
+		} finally {
+			inFlight -= bytes;
+			const wake = waiting;
+			waiting = [];
+			for (const resume of wake) resume();
+		}
+	};
+
 	// Same size, different mtime: only the content hash can tell a touch from an edit.
 	await runPool(toVerify, req.concurrency ?? 4, async (action) => {
 		try {
-			const hash = await sha256Hex(await local.read(action.key));
+			const hash = await withMemory(action.local!.size, async () => sha256Hex(await local.read(action.key)));
 			const ls: LocalStatus = hash === action.snap!.hash ? "same" : "changed";
 			const type = ACTIONS[ls][remoteStatus.get(action.key)!] ?? "touch";
 			localStatus.set(action.key, ls);
@@ -395,12 +421,41 @@ export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; 
 		if (!halted && req.stopped?.()) halted = true;
 		if (!halted) {
 			try {
-				await run(a);
+				await withMemory(footprint(a), () => run(a));
 			} catch (e) {
 				fail(a.key, e);
 			}
 		}
 		req.onProgress?.(++done, total);
+		maybeCheckpoint();
+	};
+
+	// The history as it stands: the snapshot plus every finished change whose remote side is durable.
+	// This is also what a run that stopped right here returns, so saving it loses nothing.
+	const stateNow = (): SyncState => {
+		const files: Record<string, FileRecord> = Object.fromEntries(snapshot);
+		for (const u of updates) {
+			if (u.staged) continue;
+			if (u.record) files[u.key] = u.record;
+			else delete files[u.key];
+		}
+		// A batching backend's marker only exists once a commit succeeded.
+		const durable = epochWritten && !committed ? undefined : epoch;
+		return { remote: req.remoteId, files, ...(durable ? { epoch: durable } : {}) };
+	};
+
+	// A phone app is often suspended or killed mid-sync; without these a long first sync would start over.
+	let lastCheckpoint = now().getTime();
+	let checkpointing: Promise<void> | null = null;
+	const maybeCheckpoint = () => {
+		if (!req.checkpoint || checkpointing || now().getTime() - lastCheckpoint < CHECKPOINT_MS) return;
+		lastCheckpoint = now().getTime();
+		checkpointing = req
+			.checkpoint(stateNow())
+			.catch(() => {
+				// Only a fallback: the whole history is saved when the sync ends.
+			})
+			.finally(() => (checkpointing = null));
 	};
 
 	// A batching backend makes its staged changes real here; until then the remote is unchanged, so staged
@@ -446,18 +501,20 @@ export async function syncOnce(req: SyncRequest): Promise<{ result: SyncResult; 
 		if (i + perCommit < others.length) await commit();
 	}
 	await commit();
+	// A checkpoint still being written must not land after the final history.
+	await checkpointing;
 
-	if (epochWritten && !committed) epoch = undefined;
-	const files: Record<string, FileRecord> = Object.fromEntries(snapshot);
-	for (const u of updates) {
-		if (u.staged) continue;
-		if (u.record) files[u.key] = u.record;
-		else delete files[u.key];
-		if (u.outcome) result[u.outcome].push(u.key);
-	}
+	for (const u of updates) if (!u.staged && u.outcome) result[u.outcome].push(u.key);
 	for (const list of [result.uploaded, result.downloaded, result.deletedLocal, result.deletedRemote, result.conflicts]) list.sort();
 
-	return { result, state: { remote: req.remoteId, files, ...(epoch ? { epoch } : {}) } };
+	return { result, state: stateNow() };
+}
+
+/** Bytes of file content an action holds in memory at once. */
+function footprint(a: Action): number {
+	const local = a.local?.size ?? 0;
+	const remote = a.remote?.size ?? 0;
+	return a.type === "upload" ? local : a.type === "download" ? remote : a.type === "reconcile" ? local + remote : 0;
 }
 
 function parseMarker(data: ArrayBuffer): EpochMarker | null {

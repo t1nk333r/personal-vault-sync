@@ -59,12 +59,13 @@ export function concatBytes(...parts: Bytes[]): Uint8Array {
 
 export function base64Encode(b: Bytes): string {
 	const u = b instanceof Uint8Array ? b : new Uint8Array(b);
-	let binary = "";
-	const chunk = 0x8000;
+	// Encoded in pieces of a multiple of 3 bytes, so no binary string of a whole (possibly large) file is built.
+	const parts: string[] = [];
+	const chunk = 3 * 0x2000;
 	for (let i = 0; i < u.length; i += chunk) {
-		binary += String.fromCharCode.apply(null, u.subarray(i, i + chunk) as unknown as number[]);
+		parts.push(btoa(String.fromCharCode.apply(null, u.subarray(i, i + chunk) as unknown as number[])));
 	}
-	return btoa(binary);
+	return parts.join("");
 }
 
 export function base64Decode(s: string): Uint8Array {

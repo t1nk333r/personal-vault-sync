@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
 	ancestorDirs,
+	base64Decode,
+	base64Encode,
 	base64UrlDecode,
 	base64UrlEncode,
 	compileGlobs,
@@ -86,6 +88,16 @@ test("base64url round-trips every byte value without padding", () => {
 		const encoded = base64UrlEncode(slice);
 		assert.match(encoded, /^[A-Za-z0-9_-]*$/);
 		assert.deepEqual(base64UrlDecode(encoded), slice);
+	}
+});
+
+test("base64 encodes files of any size the way Node does", () => {
+	// Lengths around the encoder's pieces: a piece that is not a multiple of 3 bytes would pad in the middle.
+	for (const length of [0, 1, 2, 3, 3 * 0x2000 - 1, 3 * 0x2000, 3 * 0x2000 + 1, 2 * 3 * 0x2000 + 2, 1_000_000]) {
+		const bytes = Uint8Array.from({ length }, (_, i) => (i * 7 + (i >> 8)) & 0xff);
+		const encoded = base64Encode(bytes);
+		assert.equal(encoded, Buffer.from(bytes).toString("base64"), `${length} bytes`);
+		assert.deepEqual(base64Decode(encoded), bytes);
 	}
 });
 
